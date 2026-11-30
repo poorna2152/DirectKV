@@ -33,6 +33,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SITE=$(python3 -c "import sys, site; print(site.getsitepackages()[0] if sys.prefix != sys.base_prefix else site.getusersitepackages())")
 mkdir -p "$SITE"
+python3 "$REPO/directkv/patch_sglang.py" "$SITE"
 
 echo "[0/4] Creating helper .pth files for Neo and FlexGen..."
 # neo/csrc contains the compiled swiftllm_c extension (not installed by pip install -e neo/)
@@ -58,12 +59,13 @@ for sp in site.getsitepackages() + [site.getusersitepackages()]:
 " 2>/dev/null)
 
 cat > "$SITE/directkv_env.pth" << PTHEOF
-import os; os.environ.setdefault('DIRECTKV_SMPV2_KERNEL_SRC', '$REPO/kernel'); os.environ.setdefault('CUTLASS_INCLUDE_DIR', '${CUTLASS_GUESS:-}')
+import os; os.environ.setdefault('DIRECTKV_KERNEL_SRC', '$REPO/csrc'); os.environ.setdefault('DIRECTKV_SMPV2_KERNEL_SRC', '$REPO/kernel'); os.environ.setdefault('CUTLASS_INCLUDE_DIR', '${CUTLASS_GUESS:-}')
 PTHEOF
 echo "  directkv_env.pth written (SMPV2_KERNEL_SRC=$REPO/kernel)"
 
 echo "[2/4] Copying backend module into SGLang..."
 mkdir -p "$SITE/sglang/srt/layers/attention/directkv_kernel"
+cp "$REPO/directkv/directkv_prefix_backend.py" "$SITE/sglang/srt/layers/attention/"
 cp "$REPO/directkv/directkv_backend.py"        "$SITE/sglang/srt/layers/attention/"
 cp "$REPO/directkv/directkv_smpv2_backend.py"  "$SITE/sglang/srt/layers/attention/"
 cp "$REPO/directkv/kernel/"*.cu                "$SITE/sglang/srt/layers/attention/directkv_kernel/"

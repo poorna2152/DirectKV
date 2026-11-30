@@ -150,6 +150,7 @@ struct SmParallelV2CpuKVParams {
     int num_m_blocks, num_n_blocks, num_n_blocks_past;
     float softmax_scale;
     int is_causal;
+    bool preprojected_kv;
 
     // GQA: num_q_heads = NH_q, gqa_ratio = NH_q / num_heads (1 for MHA)
     // Grid is (num_heads=NH_kv, batch); each CTA handles gqa_ratio Q-heads.
@@ -343,7 +344,7 @@ void sm_parallel_v2_cpu_kv_fwd_kernel(SmParallelV2CpuKVParams params)
     // ------------------------------------------------------------------
     // STARTUP: load Wk_full and Wv_full for this head into persistent smem
     // ------------------------------------------------------------------
-    {
+    if (!params.preprojected_kv) {
         constexpr int kStartupBytes = kNumProjChunks * kTmaWBytes * 2;
 
         if (tid == 0) {
@@ -392,7 +393,7 @@ void sm_parallel_v2_cpu_kv_fwd_kernel(SmParallelV2CpuKVParams params)
     // ------------------------------------------------------------------
     for (int n_block = 0; n_block < num_n_blocks; ++n_block) {
         const int n_start  = n_block * kBlockN;
-        const bool is_past = (n_block < num_n_blocks_past);
+        const bool is_past = params.preprojected_kv || n_block < num_n_blocks_past;
 
         // ==============================================================
         // STEP 1: Produce sKbuf[cur] / sVbuf[cur]

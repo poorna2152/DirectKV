@@ -166,12 +166,13 @@ static torch::Tensor directkv_fwd_impl(
     float softmax_scale,
     bool  is_causal,
     int   seqlen_past,
-    int   q_pos_start)
+    int   q_pos_start,
+    bool preprojected_kv = false)
 {
-    const int B        = (int)X.size(0);
-    const int S_new    = (int)X.size(1);
-    const int H        = (int)X.size(2);
-    const int NH       = (int)Wk.size(0);    // KV heads (NH_kv)
+    const int B        = (int)Q.size(0);
+    const int S_new    = (int)Q.size(1);
+    const int H        = preprojected_kv ? 0 : (int)X.size(2);
+    const int NH       = (int)K_cpu.size(2);    // KV heads (NH_kv)
     const int NH_q     = (int)Q.size(2);     // Q heads (NH_q; == NH for MHA)
     const int gqa_r    = NH_q / NH;          // GQA ratio (1 for MHA)
     const int S_total  = (int)K_cpu.size(1);
@@ -231,29 +232,33 @@ static torch::Tensor directkv_fwd_impl(
             "cuTensorMapEncodeTiled failed for ", name, ": err=", (int)r);
     };
     CUtensorMap h_X, h_Wk, h_Wv, h_Q, h_K, h_V;
-    cu_ok(make_tma_X  (&h_X,  X.data_ptr(),      B, S_new,   H,   kHC, kBN), "X");
-    cu_ok(make_tma_W  (&h_Wk, Wk.data_ptr(),     NH, kD,     H,   kHC),      "Wk");
-    cu_ok(make_tma_W  (&h_Wv, Wv.data_ptr(),     NH, kD,     H,   kHC),      "Wv");
+    if (!preprojected_kv) {
+        cu_ok(make_tma_X  (&h_X,  X.data_ptr(),      B, S_new,   H,   kHC, kBN), "X");
+        cu_ok(make_tma_W  (&h_Wk, Wk.data_ptr(),     NH, kD,     H,   kHC),      "Wk");
+        cu_ok(make_tma_W  (&h_Wv, Wv.data_ptr(),     NH, kD,     H,   kHC),      "Wv");
+    }
     cu_ok(make_tma_Q  (&h_Q,  Q.data_ptr(),      B, S_new,   NH_q, kD),      "Q"); // NH_q for GQA
     cu_ok(make_tma_K_cpu(&h_K, K_cpu.data_ptr(), B, S_total, NH,  kD, kBN), "K_cpu");
     cu_ok(make_tma_V_cpu(&h_V, V_cpu.data_ptr(), B, S_total, NH,  kD),      "V_cpu");
 
     // Copy to device (synchronous; descriptors are 128 bytes each)
-    TORCH_CHECK(cudaMemcpy(g_tma_X,     &h_X,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
-    TORCH_CHECK(cudaMemcpy(g_tma_Wk,    &h_Wk, sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
-    TORCH_CHECK(cudaMemcpy(g_tma_Wv,    &h_Wv, sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
+    if (!preprojected_kv) {
+        TORCH_CHECK(cudaMemcpy(g_tma_X,     &h_X,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
+        TORCH_CHECK(cudaMemcpy(g_tma_Wk,    &h_Wk, sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
+        TORCH_CHECK(cudaMemcpy(g_tma_Wv,    &h_Wv, sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
+    }
     TORCH_CHECK(cudaMemcpy(g_tma_Q,     &h_Q,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
     TORCH_CHECK(cudaMemcpy(g_tma_K_cpu, &h_K,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
     TORCH_CHECK(cudaMemcpy(g_tma_V_cpu, &h_V,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
 
     // --- Output tensor: [B, S_new, NH_q, kD] ---
-    auto O = torch::empty({B, S_new, NH_q, kD}, X.options().dtype(at::kBFloat16));
+    auto O = torch::empty({B, S_new, NH_q, kD}, Q.options());
 
     // --- Build kernel params ---
     sm_parallel_v2_cpu_kv::SmParallelV2CpuKVParams p{};
-    p.ptr_X       = X.data_ptr();
-    p.ptr_Wk      = Wk.data_ptr();
-    p.ptr_Wv      = Wv.data_ptr();
+    p.ptr_X       = preprojected_kv ? nullptr : X.data_ptr();
+    p.ptr_Wk      = preprojected_kv ? nullptr : Wk.data_ptr();
+    p.ptr_Wv      = preprojected_kv ? nullptr : Wv.data_ptr();
     p.ptr_Q       = Q.data_ptr();
     p.ptr_O       = O.data_ptr();
     p.ptr_O_run   = g_O_run;
@@ -275,6 +280,7 @@ static torch::Tensor directkv_fwd_impl(
     p.num_m_blocks      = num_m_blocks;
     p.softmax_scale     = softmax_scale;
     p.is_causal         = is_causal ? 1 : 0;
+    p.preprojected_kv   = preprojected_kv;
 
     // RoPE
     if (cos_sin.has_value() && cos_sin.value().defined()) {
@@ -636,7 +642,28 @@ torch::Tensor directkv_fwd(
         (int)seqlen_past, (int)q_pos_start);
 }
 
+// Attend directly to model-projected KV in one contiguous request row.
+static torch::Tensor directkv_attend(
+    torch::Tensor Q, torch::Tensor K, torch::Tensor V,
+    double scale, int64_t seqlen_past)
+{
+    SMPV2_CHECK_CUDA(Q);
+    SMPV2_CHECK_CPU(K); SMPV2_CHECK_CPU(V);
+    SMPV2_CHECK_CONTIG(Q); SMPV2_CHECK_CONTIG(K); SMPV2_CHECK_CONTIG(V);
+    SMPV2_CHECK_BF16(Q); SMPV2_CHECK_BF16(K); SMPV2_CHECK_BF16(V);
+    TORCH_CHECK(K.is_pinned() && V.is_pinned(), "DirectKV requires pinned KV rows");
+    TORCH_CHECK(Q.dim() == 4 && K.dim() == 4 && K.sizes() == V.sizes(),
+        "Expected Q and matching K/V in [B, S, H, D] layout");
+    TORCH_CHECK(Q.size(0) == K.size(0) && Q.size(3) == kD && K.size(3) == kD
+        && K.size(2) > 0 && Q.size(2) % K.size(2) == 0, "Invalid DirectKV attention shape");
+    TORCH_CHECK(seqlen_past >= 0 && seqlen_past % kBN == 0
+        && Q.size(1) > 0 && Q.size(1) % kBM == 0, "DirectKV requires aligned tiles");
+    return directkv_fwd_impl({}, {}, {}, Q, K, V, c10::nullopt,
+        (float)scale, true, (int)seqlen_past, -1, true);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("directkv_attend", &directkv_attend);
     m.doc() = "DirectKV CPU-KV: fused X->KV projection + Neox RoPE + attention (SM90 bf16)";
     m.def("directkv_fwd", &directkv_fwd,
         py::arg("X"),

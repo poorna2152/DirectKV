@@ -181,11 +181,14 @@ def _register_via_model_runner(mr_mod):
         def _patched_get_backend(self, backend_str):
             if backend_str == "directkv":
                 sa = self.server_args
-                if not sa.disable_radix_cache:
-                    raise ValueError(
-                        "directkv requires --disable-radix-cache. "
-                        "Add this flag when launching the server."
+                if hasattr(self.token_to_kv_pool, "execution_rows"):
+                    from sglang.srt.layers.attention.directkv_prefix_backend import (
+                        DirectKVPrefixBackend,
                     )
+
+                    return DirectKVPrefixBackend(self)
+                if not sa.disable_radix_cache:
+                    raise ValueError("DirectKV radix requires the installed SGLang 0.4.9.post6 integration")
                 if not sa.disable_cuda_graph:
                     raise ValueError(
                         "directkv requires --disable-cuda-graph. "
@@ -222,7 +225,9 @@ def _register_via_model_runner(mr_mod):
         def _patched_init_pool(self, total_gpu_memory, max_num_reqs=None, max_total_tokens=None):
             orig_init_pool(self, total_gpu_memory, max_num_reqs, max_total_tokens)
             backend = getattr(self.server_args, "attention_backend", None)
-            if backend in ("directkv", "directkv-smpv2"):
+            if backend in ("directkv", "directkv-smpv2") and not hasattr(
+                self.token_to_kv_pool, "execution_rows"
+            ):
                 _replace_pool_with_directkv(self)
 
         _patched_init_pool._directkv_patched = True
@@ -318,3 +323,121 @@ def _init_directkv_pools(runner):
             kvcache=runner.token_to_kv_pool,
             need_sort=False,
         )
+
+
+def init_eager_opt_pool(runner):
+    """Called before the pinned runner constructs its standard GPU KV pool."""
+    from collections import Counter
+
+    import torch
+
+    sa = runner.server_args
+    if sa.attention_backend not in ("directkv", "directkv-smpv2"):
+        if "directkv" in (sa.prefill_attention_backend, sa.decode_attention_backend):
+            raise ValueError("Select DirectKV with --attention-backend directkv")
+        return False
+    if sa.attention_backend == "directkv-smpv2":
+        if not sa.disable_radix_cache:
+            raise ValueError("DirectKV radix is available with --attention-backend directkv")
+        return False
+
+    cfg = runner.model_config
+    restrictions = {
+        "an unquantized OPT model with equal Q/KV heads and head dimension 128": (
+            "OPTForCausalLM" in (cfg.hf_config.architectures or [])
+            and cfg.quantization is None
+            and cfg.head_dim == 128
+            and cfg.get_num_kv_heads(1) == cfg.num_attention_heads
+        ),
+        "BF16 model and KV cache": cfg.dtype == runner.kv_cache_dtype == torch.bfloat16,
+        "a CUDA device with Hopper SM90": (
+            torch.device(runner.device).type == "cuda"
+            and torch.cuda.get_device_capability() == (9, 0)
+        ),
+        "--disable-cuda-graph and --disable-overlap-schedule": (
+            sa.disable_cuda_graph and sa.disable_overlap_schedule
+            and not sa.enable_two_batch_overlap
+        ),
+        "--tp-size 1, --pp-size 1 and --dp-size 1": (
+            sa.tp_size == sa.pp_size == sa.dp_size == 1 and not sa.enable_dp_attention
+        ),
+        "--page-size 1": runner.page_size == 1,
+        "explicit --max-running-requests and --max-total-tokens": (
+            bool(sa.max_running_requests) and bool(sa.max_total_tokens)
+        ),
+        "base attention without hierarchical KV, mixed chunks, sparsity, "
+        "disaggregation, speculation, LoRA or memory saver": (
+            not runner.use_mla_backend and not runner.is_hybrid
+            and not sa.enable_hierarchical_cache and not sa.enable_mixed_chunk
+            and not sa.enable_double_sparsity and sa.disaggregation_mode == "null"
+            and runner.spec_algorithm.is_none() and not sa.enable_lora
+            and not sa.enable_memory_saver
+            and sa.prefill_attention_backend in (None, "directkv")
+            and sa.decode_attention_backend in (None, "directkv")
+        ),
+    }
+    missing = [requirement for requirement, present in restrictions.items() if not present]
+    if missing:
+        if sa.disable_radix_cache:
+            return False
+        raise ValueError("DirectKV radix requires " + "; ".join(missing))
+
+    from sglang.srt.layers.attention.directkv_request_pool import (
+        DirectKVRequestPool,
+        RequestRowLeases,
+        cpu_kv_budget,
+    )
+    from sglang.srt.mem_cache.directkv_pool import DirectKVTokenToKVPool
+
+    heads = cfg.get_num_kv_heads(1)
+    rows = min(sa.max_running_requests, runner.req_to_token_pool.size)
+    layers = runner.num_effective_layers
+    context = cfg.context_len
+    dtype = runner.kv_cache_dtype
+    budget = cpu_kv_budget(
+        runner.max_total_num_tokens, rows, context, layers, heads, cfg.head_dim,
+        dtype.itemsize, int(os.environ.get("DIRECTKV_CPU_KV_MAX_BYTES", 8 * 1024**3)),
+    )
+    retained = DirectKVTokenToKVPool(
+        runner.max_total_num_tokens, 1, dtype, heads, cfg.head_dim, layers,
+        start_layer=runner.start_layer,
+    )
+    try:
+        execution = DirectKVRequestPool(
+            rows, context, heads, cfg.head_dim, layers,
+            start_layer=runner.start_layer, dtype=dtype,
+        )
+    except BaseException:
+        retained.k_buffer.clear()
+        retained.v_buffer.clear()
+        raise
+    retained.execution_rows = RequestRowLeases(execution)
+    retained.execution_rows.bind(runner.req_to_token_pool)
+    retained.stats = Counter()
+    retained.budget = budget
+    runner.token_to_kv_pool = retained
+    import logging
+    logging.getLogger(__name__).info("DirectKV CPU KV budget in bytes %s", budget)
+    return True
+
+
+def directkv_stats(scheduler, pool):
+    import torch
+
+    result = {
+        **pool.budget,
+        **pool.stats,
+        "execution_rows_in_use": len(pool.execution_rows.mappings),
+        "allocator_free_tokens": scheduler.token_to_kv_pool_allocator.available_size(),
+        "radix_protected_tokens": scheduler.tree_cache.protected_size(),
+        "radix_evictable_tokens": scheduler.tree_cache.evictable_size(),
+        "gpu_torch_allocated_bytes": torch.cuda.memory_allocated(),
+        "gpu_torch_reserved_bytes": torch.cuda.memory_reserved(),
+        "gpu_torch_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+    }
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                result["worker_rss_bytes"] = int(line.split()[1]) * 1024
+                break
+    return result

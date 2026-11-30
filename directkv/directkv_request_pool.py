@@ -135,27 +135,6 @@ class DirectKVRequestPool:
         return self._req_to_row[req_id]
 
     # ------------------------------------------------------------------
-    # Batch view helper — used for bucketed decode (§5.5)
-    # ------------------------------------------------------------------
-
-    def get_batch_kv(
-        self,
-        req_ids: List[int],
-        layer_id: int,
-        s_total: int,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Return (K_batch, V_batch) shaped [len(req_ids), s_total, NH_kv, D].
-        Rows are not necessarily contiguous in the pool, so this returns a
-        stacked view (zero-copy only when rows happen to be contiguous).
-        """
-        rows = [self._req_to_row[r] for r in req_ids]
-        li   = layer_id - self.start_layer
-        K = self.k_pool[li][rows, :s_total]   # [B, s_total, NH, D]
-        V = self.v_pool[li][rows, :s_total]
-        return K, V
-
-    # ------------------------------------------------------------------
     # CUDA graph support: static max-shape views
     # ------------------------------------------------------------------
 
@@ -190,17 +169,30 @@ class RequestRowLeases:
         self.mappings = {}
 
     def bind(self, request_pool):
-        free, clear = request_pool.free, request_pool.clear
+        alloc, free, clear = request_pool.alloc, request_pool.free, request_pool.clear
+        allocated = set()
+
+        def acquire(count):
+            indices = alloc(count)
+            if indices is not None:
+                allocated.update(indices)
+            return indices
 
         def release(indices):
+            released = []
             for index in (indices,) if isinstance(indices, int) else indices:
-                self.release(index)
-            return free(indices)
+                if index in allocated:
+                    allocated.remove(index)
+                    self.release(index)
+                    released.append(index)
+            return free(released)
 
         def reset():
             self.clear()
+            allocated.clear()
             return clear()
 
+        request_pool.alloc = acquire
         request_pool.free = release
         request_pool.clear = reset
 

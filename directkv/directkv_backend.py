@@ -23,7 +23,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -581,44 +580,23 @@ class DirectKVBackend(AttentionBackend):
             o_i = self._sdpa_decode_directkv(i, q, k, v, layer, meta)
             output_slots.append((i, o_i))
 
-        # Kernel path: bucket 64-aligned requests → one directkv_fwd call per bucket
-        if kernel_idxs:
-            buckets: Dict[int, List[int]] = defaultdict(list)
-            for i in kernel_idxs:
-                S_past     = meta.seq_lens_cpu[i] - 1
-                S_past_pad = _pad64(S_past) if S_past > 0 else 0
-                buckets[S_past_pad].append(i)
-
-            for S_past_pad, idxs in buckets.items():
-                Bg          = len(idxs)
-                S_new_pad   = _TILE
-                S_total_pad = S_past_pad + S_new_pad
-
-                X_pad = torch.zeros(Bg, S_new_pad, H,    dtype=torch.bfloat16, device=self.device)
-                Q_pad = torch.zeros(Bg, S_new_pad, NH_q, D, dtype=torch.bfloat16, device=self.device)
-
-                for gi, i in enumerate(idxs):
-                    S_past = meta.seq_lens_cpu[i] - 1
-                    slot   = S_past % _TILE
-                    X_pad[gi, slot] = X_flat[i]
-                    Q_pad[gi, slot] = q[i].view(NH_q, D)
-
-                req_ids = [meta.req_pool_indices_cpu[i] for i in idxs]
-                K_cpu_batch, V_cpu_batch = self._pool.get_batch_kv(req_ids, lid, S_total_pad)
-
-                O = self._directkv_fwd(
-                    X_pad, wk, wv, Q_pad,
-                    K_cpu_batch, V_cpu_batch,
-                    self._cos_sin,
-                    float(layer.scaling),
-                    True,
-                    S_past_pad,
-                    -1,
-                )
-                for gi, i in enumerate(idxs):
-                    S_past = meta.seq_lens_cpu[i] - 1
-                    slot   = S_past % _TILE
-                    output_slots.append((i, O[gi, slot]))  # [NH_q, D]
+        # Each launch writes directly into a pinned execution row. Advanced
+        # indexing would return a temporary and lose the kernel's KV writes.
+        for i in kernel_idxs:
+            S_past = meta.seq_lens_cpu[i] - 1
+            X_pad = torch.zeros(1, _TILE, H, dtype=torch.bfloat16, device=self.device)
+            Q_pad = torch.zeros(1, _TILE, NH_q, D, dtype=torch.bfloat16, device=self.device)
+            X_pad[0, 0] = X_flat[i]
+            Q_pad[0, 0] = q[i].view(NH_q, D)
+            K_cpu, V_cpu = self._pool.get_kv(
+                meta.req_pool_indices_cpu[i], lid, S_past + _TILE
+            )
+            O = self._directkv_fwd(
+                X_pad, wk, wv, Q_pad, K_cpu, V_cpu, self._cos_sin,
+                float(layer.scaling), True, S_past, -1,
+            )
+            torch.cuda.current_stream(q.device).synchronize()
+            output_slots.append((i, O[0, 0]))
 
         # Reassemble in original request order
         result = torch.empty(bs, NH_q * D, dtype=torch.bfloat16, device=self.device)

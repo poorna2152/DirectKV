@@ -103,44 +103,36 @@ def _load_extension():
         f"(CUTLASS={cutlass_inc}, kernel_src={kernel_src}) ..."
     )
 
-    nvcc_flags = [
-        "-O3",
-        "-arch=sm_90",
-        "-std=c++17",
-        "--expt-relaxed-constexpr",
-        "-DCUTE_ARCH_MMA_SM90A_ENABLED",
-        "-DCUTLASS_ARCH_MMA_SM90_ENABLED",
-        f"-I{cutlass_inc}",
-        f"-I{kernel_src}",
-    ]
-
     ext = torch.utils.cpp_extension.load(
         name="directkv_ext",
         sources=[_EXT_SOURCE],
-        extra_cuda_cflags=nvcc_flags,
+        extra_cuda_cflags=[
+            "-O3", "-gencode=arch=compute_90a,code=sm_90a",
+            "-std=c++17", "--expt-relaxed-constexpr",
+            f"-I{cutlass_inc}", f"-I{kernel_src}",
+        ],
         extra_cflags=["-O3", "-std=c++17"],
+        extra_ldflags=["-lcuda"],
         verbose=bool(int(os.environ.get("DIRECTKV_VERBOSE_BUILD", "0"))),
     )
     logger.info("[DirectKV] Extension compiled successfully.")
     return ext
 
 
-def directkv_fwd(
-    Q: torch.Tensor,       # (B, S_new, num_q_heads, head_dim)  GPU
-    Kpast: torch.Tensor,   # (B, S_past, num_kv_heads, head_dim) CPU-pinned
-    Vpast: torch.Tensor,   # (B, S_past, num_kv_heads, v_head_dim) CPU-pinned
-    Knew: torch.Tensor,    # (B, S_new, num_kv_heads, head_dim)  CPU-pinned
-    Vnew: torch.Tensor,    # (B, S_new, num_kv_heads, v_head_dim) CPU-pinned
-    softmax_scale: float,
-    is_causal: bool,
-) -> torch.Tensor:
-    """
-    Call the qcentric_attn_kernel via the JIT-compiled C extension.
+def directkv_fwd(*args):
+    return _load_extension().directkv_fwd(*args)
 
-    Returns O: (B, S_new, num_q_heads, head_dim) on GPU.
-    """
-    ext = _load_extension()
-    return ext.directkv_fwd(Q, Kpast, Vpast, Knew, Vnew, softmax_scale, is_causal)
+
+def directkv_init_tma(*args):
+    return _load_extension().directkv_init_tma(*args)
+
+
+def directkv_fwd_graph(*args):
+    return _load_extension().directkv_fwd_graph(*args)
+
+
+def directkv_attend(q, k, v, scale, past):
+    return _load_extension().directkv_attend(q, k, v, scale, past)
 
 
 # ---------------------------------------------------------------------------
