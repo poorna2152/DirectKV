@@ -26,7 +26,7 @@ def main(site):
         '''        from directkv_startup_hook import init_eager_opt_pool
         if init_eager_opt_pool(self):
             pass
-        el''' + marker.lstrip(),
+''' + marker.replace('        if ', '        elif ', 1),
     )
     scheduler = root / "managers" / "scheduler.py"
     marker = "        ret[\"load\"] = self.get_load()\n"

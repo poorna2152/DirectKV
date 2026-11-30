@@ -424,6 +424,7 @@ def init_eager_opt_pool(runner):
 def directkv_stats(scheduler, pool):
     import torch
 
+    gpu_free, gpu_total = torch.cuda.mem_get_info()
     result = {
         **pool.budget,
         **pool.stats,
@@ -431,6 +432,7 @@ def directkv_stats(scheduler, pool):
         "allocator_free_tokens": scheduler.token_to_kv_pool_allocator.available_size(),
         "radix_protected_tokens": scheduler.tree_cache.protected_size(),
         "radix_evictable_tokens": scheduler.tree_cache.evictable_size(),
+        "gpu_device_used_bytes": gpu_total - gpu_free,
         "gpu_torch_allocated_bytes": torch.cuda.memory_allocated(),
         "gpu_torch_reserved_bytes": torch.cuda.memory_reserved(),
         "gpu_torch_peak_allocated_bytes": torch.cuda.max_memory_allocated(),

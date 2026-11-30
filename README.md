@@ -165,7 +165,8 @@ bash $WORKSPACE/install.sh
 
 | Action | Source → Destination |
 |--------|----------------------|
-| Copy DirectKV backends | `directkv/directkv_backend.py`, `directkv_smpv2_backend.py` → `sglang/srt/layers/attention/` |
+| Copy DirectKV backends | `directkv_backend.py`, `directkv_smpv2_backend.py`, and `directkv_prefix_backend.py` → `sglang/srt/layers/attention/` |
+| Apply pinned radix integration | `directkv/patch_sglang.py` adds the CPU pool initialization and scheduler statistics hooks to SGLang 0.4.9.post6 |
 | Copy JIT kernel wrappers | `directkv/kernel/*.cu` + `__init__.py` → `sglang/srt/layers/attention/directkv_kernel/` |
 | Copy per-request KV pool | `directkv/directkv_request_pool.py` → `sglang/srt/layers/attention/` |
 | Copy global KV pool | `directkv/directkv_pool.py` → `sglang/srt/mem_cache/` |
@@ -472,3 +473,127 @@ The following components are taken or derived from FlashAttention-3:
 - `directkv/kernel/qcentric_extension.cu` — wraps the Q-centric attention kernel from FlashAttention-3's research branch.
 
 The DirectKV fused kernel (`csrc/directKV_kernel.cuh`) is original work.
+
+## DirectKV radix prefix reuse
+
+The initial serving configuration targets unquantized OPT-6.7B in BF16 on
+GH200 with SGLang **0.4.9.post6**. Use the `directkv` backend, page size 1,
+single-device execution, and the eager scheduler. Set the token and running
+request caps explicitly. Chunked prefill is supported. Radix reuse with
+`directkv-smpv2`, CUDA graphs, overlap scheduling, mixed chunks, hierarchical
+cache, speculative decoding, LoRA, and distributed execution is rejected.
+The older backend paths remain available with `--disable-radix-cache`.
+
+```bash
+export CUTLASS_INCLUDE_DIR=/path/to/cutlass-3.9.2/include
+bash install.sh
+python -m sglang.launch_server --model-path facebook/opt-6.7b \
+  --attention-backend directkv --dtype bfloat16 --page-size 1 \
+  --disable-cuda-graph --disable-overlap-schedule \
+  --max-running-requests 4 --max-total-tokens 768 \
+  --context-length 640 --chunked-prefill-size 256
+```
+
+Adding `--disable-radix-cache` to this command uses the same eager DirectKV
+attention path with cross-request reuse disabled. SGLang still keeps a
+request's completed prefill chunks available for the next chunk.
+
+### Ownership and publication
+
+In SGLang 0.4.9.post6, `Req.init_next_round_input` matches the radix tree and
+leaves at least the last prompt token for the logits forward pass.
+`PrefillAdder` locks the selected node and `ScheduleBatch.prepare_for_extend`
+places its slots into `ReqToTokenPool`, followed by slots allocated for the
+uncached suffix. The model receives only that suffix with its original
+positions. DirectKV reads this final mapping and gathers missing prefix KV
+into a contiguous pinned execution row for each layer. The retained CPU
+token pool is indexed directly by SGLang's allocator slots.
+
+OPT projects Q, K and V after applying absolute position embeddings. The
+eager backend copies the projected K and V, including projection biases,
+into the row and exports those same values to the new token slots. For
+aligned tiles it runs DirectKV's CUDA attention on preprojected row KV. It
+uses exact-length SDPA for unaligned prefixes or extensions. Aligned decode
+uses a padded query tile with causal masking. Blocking transfers and
+stream completion keep the host row valid while attention reads it.
+
+The non-overlapped scheduler advertises the new slots through
+`cache_unfinished_req` or `cache_finished_req` after the forward pass has
+completed all layers. Radix locks, splitting, duplicate-slot
+canonicalization, and eviction use SGLang's original implementation. DirectKV
+reloads the mapped prefix if canonicalization changes the slots underlying an
+active row.
+
+An execution row is leased to a particular allocation of a request-pool
+index. A request's stable SGLang identity can outlive that lease, as happens
+between chunks or after retraction. Temporary absence from a forward batch
+keeps the lease. Completion, in-flight abort cleanup, and retraction release
+it through SGLang's request-pool `free`. Resumption hydrates a new lease from
+the scheduler's slot mapping. Queued cancellation has no execution lease.
+Cache flush clears leases and allocator references once the scheduler is
+idle, including between-chunk work in the idle check.
+
+### CPU KV budget and metrics
+
+`DIRECTKV_CPU_KV_MAX_BYTES` defaults to 8 GiB for the eager OPT backend. The
+installer selects this pool before SGLang allocates a GPU KV slab. The worker
+checks the combined budget before allocating pinned KV:
+
+- Retained KV includes the slot-zero sentinel and all layers at the effective
+  `--max-total-tokens` cap. SGLang shares this capacity between active and
+  radix-owned token slots and evicts eligible prefixes as it needs capacity.
+- Execution KV includes K and V for every layer and admitted request, each
+  row sized to the configured context rounded up to 64.
+- Copy workspace includes a conservative allowance for one layer component
+  transfer and batched plus saved CPU slot mappings. Prefix copies gather
+  directly into the execution rows.
+
+Eviction and reset release logical slots for reuse within the fixed slabs.
+The budget bounds KV tensor payloads and their copy workspace. Worker RSS
+also includes the model loader, runtime, and allocator overhead.
+
+`/get_server_info` exposes `internal_states[0].directkv` with prefill work,
+prefix-copy bytes and seconds, CUDA/SDPA counts, row use, radix occupancy,
+allocator free slots, the CPU KV budget, worker RSS, and GPU memory. The
+prefill prefix counter includes earlier chunks of the same request. Use
+`meta_info.cached_tokens` for per-request reuse and
+`prefill_computed_tokens` deltas for actual model prefill work. GPU device
+usage includes other processes on the device, while the PyTorch counters
+cover allocations tracked by PyTorch.
+
+### Verification and benchmark commands
+
+In an environment with CPU PyTorch installed:
+
+```bash
+pip install --no-deps sglang==0.4.9.post6
+pip install pytest numpy triton msgspec pyzmq pydantic
+python tests/run_cpu_correctness.py -q
+```
+
+The CPU runner loads the pinned SGLang request pool, token allocator and
+radix implementation with CPU tensors. The standalone CUDA regression can
+be compiled and run with:
+
+```bash
+nvcc -std=c++17 --expt-relaxed-constexpr -arch=sm_90a \
+  -I csrc -I "$CUTLASS_INCLUDE_DIR" tests/test_directkv_cpu_kv.cu \
+  -o /tmp/directkv-kernel-correctness -lcuda
+/tmp/directkv-kernel-correctness
+```
+
+On GH200, with the GPU dependencies installed and `install.sh` applied:
+
+```bash
+export DIRECTKV_RUN_GH200_TESTS=1
+export DIRECTKV_OPT_MODEL=/path/to/opt-6.7b-hf
+python -m pytest -q tests/test_directkv_prefix_gpu.py -k 'not benchmark'
+DIRECTKV_BENCHMARK_JSON=/tmp/directkv-prefix-benchmark.json \
+  python -m pytest -qs tests/test_directkv_prefix_gpu.py -k benchmark
+```
+
+The serving suite compares normalized logits on fixed vocabulary probes
+against the cache-disabled run and checks both reuse and newly computed
+tokens. The standalone CUDA suite compares raw attention outputs against a
+CPU reference. The benchmark records five cold/warm pairs with the same
+server, prompt, and output length. Timing measurements are informational.

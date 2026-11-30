@@ -1,20 +1,9 @@
-"""
-DirectKV CUDA Extension Loader
-================================
-Lazy JIT-compilation of the kernel wrappers using torch.utils.cpp_extension.load.
+"""JIT loaders for the DirectKV and SMPv2 SM90 CUDA extensions.
 
-Two extensions are provided:
-  directkv_fwd  — qcentric_attn_kernel (original, Q-centric attention)
-  smpv2_fwd     — sm_parallel_v2_cpu_kv_fwd_kernel (fused projection + RoPE + attention)
-
-To use the custom kernel path:
-  1. Set DIRECTKV_USE_CUSTOM_KERNEL=1
-  2. Set CUTLASS_INCLUDE_DIR to the CUTLASS headers root, e.g.:
-       /home/ubuntu/.local/lib/python3.10/site-packages/deep_gemm/include
-  3. Set KERNEL_SRC_DIR to the autoresearch kernel sources (for directkv_fwd), e.g.:
-       /workspace/sglang/flash-attention/autoresearch/kernel
-
-The extensions are compiled on first use and cached by torch.
+DirectKV exposes fused projection and attention over model-projected KV.
+SMPv2 exposes its existing fused projection kernel. Installation points
+DIRECTKV_KERNEL_SRC and DIRECTKV_SMPV2_KERNEL_SRC at the checked-out
+headers. Set CUTLASS_INCLUDE_DIR to the CUTLASS include directory.
 """
 
 from __future__ import annotations

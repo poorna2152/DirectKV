@@ -77,8 +77,10 @@ class TestDirectKVPool(unittest.TestCase):
             v_head_dim=head_dim,
             start_layer=0,
             end_layer=layer_num,
+            pin_memory=torch.cuda.is_available(),
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA pinned allocator required")
     def test_pinned_memory(self):
         pool = self._make_pool()
         self.assertTrue(pool.get_key_buffer(0).is_pinned())
@@ -169,6 +171,7 @@ class TestDecodeForward(unittest.TestCase):
             head_num=nkvh, head_dim=D,
             layer_num=1, v_head_dim=D,
             start_layer=0, end_layer=1,
+            pin_memory=torch.cuda.is_available(),
         )
 
         # Allocate token slots and store random KV
@@ -247,6 +250,7 @@ class TestExtendForward(unittest.TestCase):
             head_num=nkvh, head_dim=D,
             layer_num=1, v_head_dim=D,
             start_layer=0, end_layer=1,
+            pin_memory=torch.cuda.is_available(),
         )
 
         # Populate prefix KV

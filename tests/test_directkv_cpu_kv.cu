@@ -203,6 +203,7 @@ struct Config {
     const char* name;
     int B, NH, S_new, S_past, H;
     bool is_causal;
+    bool preprojected = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -351,10 +352,6 @@ static bool run_test(const Config& cfg) {
     p.tma_K_cpu = d_tma_K_cpu;
     p.tma_V_cpu = d_tma_V_cpu;
 
-    // Launch
-    CUDA_CHECK(sm_parallel_v2_cpu_kv::launch_sm_parallel_v2_cpu_kv<Traits>(p, 0));
-    CUDA_CHECK(cudaDeviceSynchronize());
-
     // ------------------------------------------------------------------
     // Reference computation (fp32, host)
     // ------------------------------------------------------------------
@@ -404,6 +401,21 @@ static bool run_test(const Config& cfg) {
         K_full[fi] = K_new_fp32[ni];
         V_full[fi] = V_new_fp32[ni];
     }
+
+    if (cfg.preprojected) {
+        p.preprojected_kv = true;
+        p.tma_X = p.tma_Wk = p.tma_Wv = nullptr;
+        for (size_t i = 0; i < K_full.size(); ++i) {
+            K_cpu[i] = __float2bfloat16(K_full[i]);
+            V_cpu[i] = __float2bfloat16(V_full[i]);
+            K_full[i] = __bfloat162float(K_cpu[i]);
+            V_full[i] = __bfloat162float(V_cpu[i]);
+        }
+    }
+
+    // Launch
+    CUDA_CHECK(sm_parallel_v2_cpu_kv::launch_sm_parallel_v2_cpu_kv<Traits>(p, 0));
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     // Attention reference: O_ref[b, s_q, h, :] = attn(Q[b,s_q,h,:], K_full[b,:,h,:], V_full[b,:,h,:])
     std::vector<float> O_ref(B*S_q*NH*kD, 0);
@@ -554,6 +566,8 @@ int main() {
         {"dec-noncausal",     1,  4,  128,    512, 128, false},
         {"dec-b4",            4,  8,   64,    256, 128, true },
         {"dec-longctx",       1,  8,   64,   4096, 128, true },
+        {"prefix-row-64",     1,  2,   64,     64, 128, true, true},
+        {"prefix-row-128",    1,  2,  128,    128, 128, true, true},
     };
 
     int passed = 0, total = 0;

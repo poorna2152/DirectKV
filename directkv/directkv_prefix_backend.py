@@ -37,7 +37,10 @@ class DirectKVPrefixBackend(AttentionBackend):
         else:
             self.stats["prefill_batches"] += 1
             self.stats["prefill_prefix_tokens"] += sum(prefix)
-            self.stats["prefill_computed_tokens"] += sum(lengths) - sum(prefix)
+            computed = batch.input_ids.numel()
+            if computed != sum(lengths) - sum(prefix):
+                raise RuntimeError("DirectKV prefill input and scheduler token mapping disagree")
+            self.stats["prefill_computed_tokens"] += computed
 
         # Read the final scheduler mapping, including canonical slots installed
         # by cache_unfinished_req. One transfer covers the whole forward batch.
@@ -77,7 +80,8 @@ class DirectKVPrefixBackend(AttentionBackend):
 
             for row, projected, retained in zip((key, value), (k, v), retained_kv):
                 row[0, past:length].copy_(
-                    projected[token_offset:end].reshape(new, self.heads, self.dim).cpu()
+                    projected[token_offset:end].reshape(new, self.heads, self.dim),
+                    non_blocking=False,
                 )
                 publish_row_suffix(row, retained, slots, past)
 
