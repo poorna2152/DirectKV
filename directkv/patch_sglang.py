@@ -51,6 +51,107 @@ def main(site):
                        "            and self.running_batch"),
     )
 
+    adaptive_patches(root, model_runner, scheduler)
+
+
+def adaptive_patches(root, model_runner, scheduler):
+    server_args = root / "server_args.py"
+    marker = '    attention_backend: Optional[str] = None\n'
+    replace_once(server_args, marker, marker + """    adaptive_force: Optional[str] = None
+    adaptive_gpu_kv_tokens: Optional[int] = None
+    adaptive_sdpa_max_bytes: int = 2 * 1024**3
+    adaptive_hbm_headroom_bytes: int = 256 * 1024**2
+""")
+    marker = '                "aiter",\n'
+    replace_once(server_args, marker, '                "adaptive",\n' + marker)
+    marker = '        parser.add_argument(\n            "--attention-backend",\n'
+    replace_once(server_args, marker, """        parser.add_argument("--adaptive-force", choices=["triton", "directkv"], help="Default path for adaptive requests.")
+        parser.add_argument("--adaptive-gpu-kv-tokens", type=int, help="Physical GPU KV token capacity for adaptive mode.")
+        parser.add_argument("--adaptive-sdpa-max-bytes", type=int, default=ServerArgs.adaptive_sdpa_max_bytes)
+        parser.add_argument("--adaptive-hbm-headroom-bytes", type=int, default=ServerArgs.adaptive_hbm_headroom_bytes)
+""" + marker)
+
+    marker = "        self.max_total_num_tokens = self.profile_max_num_token(total_gpu_memory)\n"
+    replace_once(model_runner, marker, marker + """        if self.server_args.attention_backend == "adaptive":
+            self.adaptive_profiled_gpu_tokens = self.max_total_num_tokens
+""")
+    marker = (
+        "        if max_total_tokens is not None:\n"
+        "            if max_total_tokens > self.max_total_num_tokens:\n"
+    )
+    replace_once(model_runner, marker, """        if self.server_args.attention_backend == "adaptive" and max_total_tokens is not None:
+            self.max_total_num_tokens = max_total_tokens
+""" + marker.replace("        if ", "        elif ", 1))
+
+    marker = "        self.decode_mem_cache_buf_multiplier = (\n"
+    replace_once(scheduler, marker, """        tiers = getattr(self.token_to_kv_pool_allocator.get_kvcache(), "adaptive", None)
+        self.adaptive_kv = None
+        if tiers is not None:
+            from sglang.srt.managers.directkv_adaptive_scheduler import AdaptiveScheduler
+
+            tiers.attach_allocator(self.token_to_kv_pool_allocator)
+            self.adaptive_kv = AdaptiveScheduler(tiers, self)
+
+""" + marker)
+    marker = "    def get_next_batch_to_run(self) -> Optional[ScheduleBatch]:\n"
+    replace_once(scheduler, marker, marker + """        if self.adaptive_kv is not None:
+            return self.adaptive_kv.next_batch(self._get_next_batch_to_run)
+        return self._get_next_batch_to_run()
+
+    def _get_next_batch_to_run(self) -> Optional[ScheduleBatch]:
+""")
+    marker = """            req.init_next_round_input(self.tree_cache)
+            res = adder.add_one_req(req, has_chunked_req=(self.chunked_req is not None))
+"""
+    replace_once(scheduler, marker, """            req.init_next_round_input(self.tree_cache)
+            if self.adaptive_kv is not None:
+                decision = self.adaptive_kv.choose(req)
+                if decision[0] != self.adaptive_kv.backend:
+                    continue
+""" + marker.splitlines(keepends=True)[1] + """            if self.adaptive_kv is not None and req in adder.can_run_list:
+                self.adaptive_kv.admit(req, decision)
+""")
+    marker = "                result = self.run_batch(batch)\n                self.process_batch_result(batch, result)\n"
+    replace_once(scheduler, marker, """                if self.adaptive_kv is not None:
+                    self.adaptive_kv.begin(batch)
+""" + marker + """                if self.adaptive_kv is not None:
+                    self.adaptive_kv.end(batch)
+""")
+    marker = "            self._extend_requests_to_queue(retracted_reqs, is_retracted=True)\n"
+    replace_once(scheduler, marker, """            if self.adaptive_kv is not None:
+                for req in retracted_reqs:
+                    self.adaptive_kv.release(req)
+""" + marker)
+    marker = (
+        "            and self.chunked_req is None\n"
+        "            and self.running_batch.is_empty()\n"
+        "            and (self.pp_size == 1 or all(x.is_empty() for x in self.running_mbs))\n"
+    )
+    replace_once(scheduler, marker, marker + """            and (self.adaptive_kv is None or not self.adaptive_kv.reqs)
+""")
+    marker = "            self.token_to_kv_pool_allocator.clear()\n"
+    replace_once(scheduler, marker, marker + """            if self.adaptive_kv is not None:
+                self.adaptive_kv.reset()
+""")
+    marker = """        for req in reqs:
+            if not req.finished() and (
+                recv_req.abort_all or req.rid.startswith(recv_req.rid)
+"""
+    replace_once(scheduler, marker, """        if self.adaptive_kv is not None:
+            reqs = list(self.adaptive_kv.reqs.values())
+
+""" + marker)
+    # Validate request-local overrides at the tokenizer's existing error boundary.
+    tokenizer = root / "managers" / "tokenizer_manager.py"
+    # The pinned tokenizer validates SamplingParams before constructing
+    # TokenizedGenerateReqInput. Add the adaptive option check at that point.
+    marker = "        sampling_params = SamplingParams(**sampling_kwargs)\n"
+    replace_once(tokenizer, marker, marker + """        if self.server_args.attention_backend == "adaptive":
+            from directkv_startup_hook import validate_adaptive_override
+
+            validate_adaptive_override(sampling_params)
+""")
+
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]))

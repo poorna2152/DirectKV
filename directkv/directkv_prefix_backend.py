@@ -104,6 +104,8 @@ class DirectKVPrefixBackend(AttentionBackend):
                 self.stats["cuda_decode" if new == 1 else "cuda_extend"] += 1
             else:
                 # Blocking transfers also protect the host row from reuse.
+                if q.is_cuda:
+                    self.stats["sdpa_staged_kv_bytes"] += (key.numel() + value.numel()) * key.element_size()
                 key_gpu = key.to(q.device).transpose(1, 2)
                 value_gpu = value.to(q.device).transpose(1, 2)
                 mask = None

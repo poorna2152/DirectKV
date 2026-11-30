@@ -597,3 +597,89 @@ against the cache-disabled run and checks both reuse and newly computed
 tokens. The standalone CUDA suite compares raw attention outputs against a
 CPU reference. The benchmark records five cold/warm pairs with the same
 server, prompt, and output length. Timing measurements are informational.
+
+## Adaptive Triton and DirectKV
+
+With the pinned installation, select `--attention-backend triton`,
+`--attention-backend directkv`, or `--attention-backend adaptive`.
+The adaptive path targets the same single-device, eager OPT BF16 setup
+as prefix-enabled DirectKV. It requires radix caching enabled, CUDA graphs
+and overlap scheduling disabled, and explicit logical and GPU slot limits.
+
+```bash
+export CUTLASS_INCLUDE_DIR=/path/to/cutlass-3.9.2/include
+bash install.sh
+python -m sglang.launch_server --model-path /path/to/opt-6.7b-hf \
+  --attention-backend adaptive --dtype bfloat16 --page-size 1 \
+  --disable-cuda-graph --disable-overlap-schedule \
+  --max-running-requests 4 --max-total-tokens 768 \
+  --adaptive-gpu-kv-tokens 256 --context-length 640 --chunked-prefill-size 256
+```
+
+`--max-total-tokens` caps logical slots backed by the CPU slab.
+`--adaptive-gpu-kv-tokens` caps physical Triton slots and must fit within the
+worker's startup HBM profile. To test either path, pass
+`--adaptive-force triton` or `--adaptive-force directkv`. For a request-local
+override on a native `/generate` request, set
+`sampling_params.custom_params.directkv_backend` to `triton` or `directkv`.
+The request-local setting takes precedence over the server default and both
+use the same capacity checks. The selected backend stays with the request
+through decode, chunk continuations, and retraction.
+
+The scheduler attempts one homogeneous cohort per forward and alternates
+between Triton and DirectKV when both have work. It matches the existing
+SGLang radix tree before admission. A Triton request consumes its missing
+GPU prefix slots, uncached prompt slots, and a reservation for its maximum
+remaining decode growth. The scheduler subtracts existing growth
+reservations from free plus reclaimable GPU slots. An existing GPU copy of
+a matched token counts toward the request's reservation. When Triton
+cannot fit, DirectKV is eligible if the logical KV and row budgets fit and
+there is enough HBM for a conservative SDPA workspace estimate. Otherwise
+the request stays queued. A request whose forced path never fits will remain
+queued until it is cancelled or capacity is available.
+
+`--adaptive-sdpa-max-bytes` defaults to 2 GiB.
+`--adaptive-hbm-headroom-bytes` defaults to 256 MiB and is subtracted from
+currently free HBM before checking workspace. The estimate covers staged KV,
+a causal mask and BF16/FP32 attention temporaries. It does not reserve HBM
+against allocations by other processes. DirectKV uses exact-length SDPA on
+unaligned tiles and reports the bytes staged there separately from tier
+migration. Admission conservatively charges the fallback workspace even
+when some steps are aligned.
+
+Radix entries keep their logical slots when GPU residency changes. Triton
+reads a separate physical mapping, and an idle GPU slot is released only
+after all layers have valid CPU KV. A GPU reader pins its current mappings
+through its reservation. Cross-tier restores publish after completed copies,
+and the logical allocator drops both residency records on eviction or
+reset. `internal_states[0].directkv` in `/get_server_info` reports selections,
+growth pressure through slot counts and admission logs, prefill work per
+backend, Triton/DirectKV/SDPA calls, cross-tier copies, and SDPA staging bytes.
+
+On GH200 after installation, run the adaptive and fixed-prefix checks with:
+
+```bash
+export DIRECTKV_RUN_GH200_TESTS=1
+export DIRECTKV_OPT_MODEL=/path/to/opt-6.7b-hf
+python -m pytest -q tests/test_directkv_adaptive_gpu.py
+python -m pytest -q tests/test_directkv_prefix_gpu.py -k 'not benchmark'
+```
+
+The companion `LLM_Memory_Management` checkout contains the three-mode
+agent sweep on branch `feature/adaptive-kv-benchmark`. From that checkout:
+
+```bash
+MODEL_PATH=/path/to/opt-6.7b-hf BACKENDS='triton directkv adaptive' \
+  OUTDIR="$PWD/results/adaptive-comparison" GPU_KV_TOKENS=4096 \
+  MAX_TOTAL_TOKENS=8192 CONTEXT_LENGTH=1536 MEM_FRACTION_STATIC=0.70 \
+  bash sweep_both.sh 2 4 8 16 32
+```
+
+The sweep runs the servers in isolation from each other, keeps radix
+enabled, flushes between pressure levels, and replays identical prompts
+and output token counts. Fixed Triton and adaptive use the same GPU KV
+slot cap. Fixed DirectKV and adaptive use the same CPU token cap. All
+three use the same HBM profiling fraction. The request CSV records agent
+completion time, TTFT, time per output token, and reused prefix tokens.
+The per-level `backend_stats_*.json` records backend selections, kernel
+calls, KV copy bytes, and SDPA staging bytes.

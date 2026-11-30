@@ -80,6 +80,9 @@ fi
 
 echo "[3/4] Copying pool module into SGLang..."
 mkdir -p "$SITE/sglang/srt/mem_cache"
+cp "$REPO/directkv/directkv_tiers.py" "$SITE/sglang/srt/mem_cache/"
+cp "$REPO/directkv/directkv_adaptive_scheduler.py" "$SITE/sglang/srt/managers/"
+cp "$REPO/directkv/directkv_adaptive_backend.py" "$SITE/sglang/srt/layers/attention/"
 cp "$REPO/directkv/directkv_pool.py"         "$SITE/sglang/srt/mem_cache/"
 cp "$REPO/directkv/directkv_request_pool.py" "$SITE/sglang/srt/layers/attention/"
 cp "$REPO/baseline/pie/kv_cache_offload.py"   "$SITE/sglang/srt/layers/"

@@ -46,7 +46,7 @@ class Server:
         with self.open("/flush_cache"):
             pass
 
-    def generate(self, ids, *, stream=False, output=4):
+    def generate(self, ids, *, stream=False, output=4, force=None):
         body = {
             "input_ids": ids,
             "sampling_params": {"temperature": 0, "max_new_tokens": output, "ignore_eos": True},
@@ -55,6 +55,8 @@ class Server:
             "token_ids_logprob": PROBE_IDS,
             "stream": stream,
         }
+        if force is not None:
+            body["sampling_params"]["custom_params"] = {"directkv_backend": force}
         start = monotonic()
         with self.open("/generate", body) as response:
             if not stream:
@@ -71,7 +73,7 @@ class Server:
 
 
 @contextmanager
-def run_server(disable=False):
+def run_server(disable=False, backend="directkv", extra_args=()):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -80,11 +82,12 @@ def run_server(disable=False):
     command = [
         sys.executable, "-m", "sglang.launch_server",
         "--model-path", model, "--port", str(port), "--host", "127.0.0.1",
-        "--attention-backend", "directkv", "--dtype", "bfloat16",
+        "--attention-backend", backend, "--dtype", "bfloat16",
         "--disable-cuda-graph", "--disable-overlap-schedule", "--page-size", "1",
         "--max-running-requests", "4", "--max-total-tokens", "768",
         "--context-length", "640", "--chunked-prefill-size", "256",
         "--mem-fraction-static", "0.50", "--schedule-policy", "fcfs",
+        "--skip-server-warmup", *extra_args,
     ]
     if disable:
         command.append("--disable-radix-cache")
@@ -95,8 +98,8 @@ def run_server(disable=False):
             deadline = monotonic() + 900
             while monotonic() < deadline and proc.poll() is None:
                 try:
-                    server.stats()
-                    break
+                    with server.open("/get_server_info"):
+                        break
                 except OSError:
                     sleep(1)
             else:
@@ -263,6 +266,7 @@ def test_eviction_and_memory_plateau(servers):
 def test_cold_warm_benchmark(warm_server):
     warm = warm_server
     prompts = prompt(128, 4100)
+    warm.generate(prompt(64, 4099), output=2)  # Warm the CUDA and SDPA paths.
     records = []
     for _ in range(5):
         warm.flush()

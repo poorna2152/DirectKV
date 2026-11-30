@@ -179,6 +179,12 @@ def _register_via_model_runner(mr_mod):
     orig_get = getattr(ModelRunner, "_get_attention_backend_from_str", None)
     if orig_get is not None and not getattr(orig_get, "_directkv_patched", False):
         def _patched_get_backend(self, backend_str):
+            if backend_str == "adaptive":
+                from sglang.srt.layers.attention.directkv_adaptive_backend import (
+                    AdaptiveAttentionBackend,
+                )
+
+                return AdaptiveAttentionBackend(self)
             if backend_str == "directkv":
                 sa = self.server_args
                 if hasattr(self.token_to_kv_pool, "execution_rows"):
@@ -332,7 +338,7 @@ def init_eager_opt_pool(runner):
     import torch
 
     sa = runner.server_args
-    if sa.attention_backend not in ("directkv", "directkv-smpv2"):
+    if sa.attention_backend not in ("directkv", "directkv-smpv2", "adaptive"):
         if "directkv" in (sa.prefill_attention_backend, sa.decode_attention_backend):
             raise ValueError("Select DirectKV with --attention-backend directkv")
         return False
@@ -341,6 +347,7 @@ def init_eager_opt_pool(runner):
             raise ValueError("DirectKV radix is available with --attention-backend directkv")
         return False
 
+    adaptive = sa.attention_backend == "adaptive"
     cfg = runner.model_config
     restrictions = {
         "an unquantized OPT model with equal Q/KV heads and head dimension 128": (
@@ -372,15 +379,29 @@ def init_eager_opt_pool(runner):
             and not sa.enable_double_sparsity and sa.disaggregation_mode == "null"
             and runner.spec_algorithm.is_none() and not sa.enable_lora
             and not sa.enable_memory_saver
-            and sa.prefill_attention_backend in (None, "directkv")
-            and sa.decode_attention_backend in (None, "directkv")
+            and sa.prefill_attention_backend in (None, sa.attention_backend)
+            and sa.decode_attention_backend in (None, sa.attention_backend)
         ),
     }
+    if adaptive:
+        restrictions["generation with radix enabled and torch compile disabled"] = (
+            not sa.disable_radix_cache and not sa.enable_torch_compile and not sa.is_embedding
+        )
+        restrictions["--adaptive-gpu-kv-tokens within the profiled HBM slot limit"] = (
+            sa.adaptive_gpu_kv_tokens is not None
+            and 0 < sa.adaptive_gpu_kv_tokens <= min(
+                runner.adaptive_profiled_gpu_tokens, runner.max_total_num_tokens
+            )
+        )
+        restrictions["nonnegative HBM headroom and SDPA byte limits"] = (
+            sa.adaptive_hbm_headroom_bytes >= 0 and sa.adaptive_sdpa_max_bytes >= 0
+        )
+
     missing = [requirement for requirement, present in restrictions.items() if not present]
     if missing:
-        if sa.disable_radix_cache:
+        if sa.disable_radix_cache and not adaptive:
             return False
-        raise ValueError("DirectKV radix requires " + "; ".join(missing))
+        raise ValueError(f"{sa.attention_backend} requires " + "; ".join(missing))
 
     from sglang.srt.layers.attention.directkv_request_pool import (
         DirectKVRequestPool,
@@ -415,6 +436,19 @@ def init_eager_opt_pool(runner):
     retained.execution_rows.bind(runner.req_to_token_pool)
     retained.stats = Counter()
     retained.budget = budget
+    if adaptive:
+        from sglang.srt.mem_cache.directkv_tiers import TieredKV
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        gpu = MHATokenToKVPool(
+            sa.adaptive_gpu_kv_tokens, 1, dtype, heads, cfg.head_dim,
+            layers, runner.device, False, start_layer=runner.start_layer,
+        )
+        retained.adaptive = TieredKV(
+            retained, gpu, sa.adaptive_gpu_kv_tokens, layers, runner.start_layer,
+            2 * layers * heads * cfg.head_dim * dtype.itemsize,
+            transfer_chunk=min(context, 16),
+        )
     runner.token_to_kv_pool = retained
     import logging
     logging.getLogger(__name__).info("DirectKV CPU KV budget in bytes %s", budget)
@@ -428,6 +462,7 @@ def directkv_stats(scheduler, pool):
     result = {
         **pool.budget,
         **pool.stats,
+        **(pool.adaptive.snapshot() if hasattr(pool, "adaptive") else {}),
         "execution_rows_in_use": len(pool.execution_rows.mappings),
         "allocator_free_tokens": scheduler.token_to_kv_pool_allocator.available_size(),
         "radix_protected_tokens": scheduler.tree_cache.protected_size(),
@@ -443,3 +478,12 @@ def directkv_stats(scheduler, pool):
                 result["worker_rss_bytes"] = int(line.split()[1]) * 1024
                 break
     return result
+
+
+def validate_adaptive_override(sampling_params):
+    params = sampling_params.custom_params
+    if params is not None:
+        if not isinstance(params, dict):
+            raise ValueError("sampling_params.custom_params must be an object")
+        if params.get("directkv_backend") not in (None, "triton", "directkv"):
+            raise ValueError("directkv_backend must be triton or directkv")

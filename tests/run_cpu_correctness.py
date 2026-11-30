@@ -42,8 +42,9 @@ def main():
     )
     root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(root))
-    from directkv import directkv_pool, directkv_request_pool
+    from directkv import directkv_pool, directkv_request_pool, directkv_tiers
 
+    sys.modules["sglang.srt.mem_cache.directkv_tiers"] = directkv_tiers
     sys.modules["sglang.srt.mem_cache.directkv_pool"] = directkv_pool
     sys.modules["sglang.srt.layers.attention.directkv_request_pool"] = directkv_request_pool
     module("sglang.srt.layers.attention.directkv_kernel", directkv_attend=gpu_only)
@@ -52,6 +53,7 @@ def main():
     return pytest.main([
         str(root / "tests/test_directkv_correctness.py"),
         str(root / "tests/test_directkv_prefix_cpu.py"),
+        str(root / "tests/test_directkv_adaptive_cpu.py"),
         *sys.argv[1:],
     ])
 
