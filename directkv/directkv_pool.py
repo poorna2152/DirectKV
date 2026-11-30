@@ -11,7 +11,7 @@ Assumptions / MVP constraints
 ------------------------------
 * BF16 / FP16 only (no FP8, no INT4).
 * Causal MHA / GQA (no MLA, no sliding-window).
-* No prefix/radix cache (caller must pass --disable-radix-cache).
+* The scheduler owns token slots, including radix references when enabled.
 * No speculative decoding.
 * `enable_memory_saver` is silently ignored (pinned memory does not benefit
   from the lazy-allocation trick used for GPU memory).
@@ -63,6 +63,8 @@ class DirectKVTokenToKVPool(KVCache):
         v_head_dim: Optional[int] = None,
         start_layer: Optional[int] = None,
         end_layer: Optional[int] = None,
+        allocate=torch.zeros,
+        pin_memory: bool = True,
     ):
         # Validate dtype before calling super().__init__ (which may log sizes)
         if dtype not in (torch.float16, torch.bfloat16):
@@ -86,14 +88,17 @@ class DirectKVTokenToKVPool(KVCache):
         self.head_dim = head_dim
         self.v_head_dim = v_head_dim if v_head_dim is not None else head_dim
 
-        self._create_buffers()
+        # ModelRunner.end_layer is exclusive. KVCache's default uses an
+        # inclusive end, so size this storage by the effective layer count.
+        self.end_layer = self.start_layer + layer_num - 1
+        self._create_buffers(allocate, pin_memory)
         self._finalize_allocation_log(size)
 
     # ------------------------------------------------------------------
     # Buffer allocation
     # ------------------------------------------------------------------
 
-    def _create_buffers(self) -> None:
+    def _create_buffers(self, allocate, pin_memory) -> None:
         """Allocate CPU-pinned K and V buffers for each layer."""
         num_layers = self.end_layer - self.start_layer + 1
         k_shape = (self.size + 1, self.head_num, self.head_dim)
@@ -123,11 +128,14 @@ class DirectKVTokenToKVPool(KVCache):
         self.k_buffer: list[torch.Tensor] = []
         self.v_buffer: list[torch.Tensor] = []
 
-        for _ in range(num_layers):
-            k = torch.zeros(k_shape, dtype=self.dtype, pin_memory=True)
-            v = torch.zeros(v_shape, dtype=self.dtype, pin_memory=True)
-            self.k_buffer.append(k)
-            self.v_buffer.append(v)
+        try:
+            for _ in range(num_layers):
+                self.k_buffer.append(allocate(k_shape, dtype=self.dtype, pin_memory=pin_memory))
+                self.v_buffer.append(allocate(v_shape, dtype=self.dtype, pin_memory=pin_memory))
+        except BaseException:
+            self.k_buffer.clear()
+            self.v_buffer.clear()
+            raise
 
     def _finalize_allocation_log(self, size: int) -> None:
         """Set mem_usage / token_stride and log the allocation (matches MHATokenToKVPool convention)."""

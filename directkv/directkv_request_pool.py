@@ -46,6 +46,8 @@ class DirectKVRequestPool:
         num_layers: int,
         start_layer: int = 0,
         dtype: torch.dtype = torch.bfloat16,
+        allocate=torch.zeros,
+        pin_memory: bool = True,
     ):
         self.max_reqs       = max_reqs
         self.max_seqlen_pad = _pad64(max_seqlen)
@@ -64,16 +66,18 @@ class DirectKVRequestPool:
         )
 
         # k_pool[li][row] = Tensor[max_seqlen_pad, NH_kv, D]  CPU-pinned
-        self.k_pool: List[torch.Tensor] = []
-        self.v_pool: List[torch.Tensor] = []
-        for _ in range(num_layers):
-            k = torch.zeros(
-                max_reqs, self.max_seqlen_pad, num_kv_heads, head_dim,
-                dtype=dtype, pin_memory=True,
-            )
-            v = torch.zeros_like(k)
-            self.k_pool.append(k)
-            self.v_pool.append(v)
+        shape = (max_reqs, self.max_seqlen_pad, num_kv_heads, head_dim)
+        k_pool, v_pool = [], []
+        try:
+            for _ in range(num_layers):
+                k_pool.append(allocate(shape, dtype=dtype, pin_memory=pin_memory))
+                v_pool.append(allocate(shape, dtype=dtype, pin_memory=pin_memory))
+        except BaseException:
+            k_pool.clear()
+            v_pool.clear()
+            raise
+        self.k_pool, self.v_pool = k_pool, v_pool
+        self.bytes = int(2 * max_reqs * num_layers * row_bytes)
 
         # Free-list of row indices
         self._free: List[int] = list(range(max_reqs))
@@ -172,3 +176,82 @@ class DirectKVRequestPool:
             f"layers={self.num_layers}, "
             f"free={len(self._free)})"
         )
+
+
+class RequestRowLeases:
+    """Execution rows live until the scheduler releases their request slots.
+
+    Each assignment has its own lease object. A recycled numeric slot starts
+    with an empty mapping even when it is assigned to the same execution row.
+    """
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.mappings = {}
+
+    def bind(self, request_pool):
+        free, clear = request_pool.free, request_pool.clear
+
+        def release(indices):
+            for index in (indices,) if isinstance(indices, int) else indices:
+                self.release(index)
+            return free(indices)
+
+        def reset():
+            self.clear()
+            return clear()
+
+        request_pool.free = release
+        request_pool.clear = reset
+
+    def prefix_to_load(self, index, slots, past):
+        if index not in self.mappings:
+            self.rows.alloc(index)
+            self.mappings[index] = slots[:0]
+        mapped = self.mappings[index]
+        # cache_unfinished_req can replace duplicate slots with the radix
+        # branch's canonical slots while keeping the request slot allocated.
+        if len(mapped) >= past and torch.equal(mapped[:past], slots[:past]):
+            return slots[:0]
+        return slots[:past]
+
+    def commit(self, index, slots):
+        self.mappings[index] = slots.clone()
+
+    def release(self, index):
+        self.mappings.pop(index, None)
+        self.rows.free(index)
+
+    def clear(self):
+        for index in list(self.mappings):
+            self.release(index)
+
+
+def load_row_prefix(row, retained, slots):
+    if slots.numel():
+        torch.index_select(retained, 0, slots, out=row[0, :len(slots)])
+
+
+def publish_row_suffix(row, retained, slots, past):
+    retained.index_copy_(0, slots[past:], row[0, past:len(slots)])
+
+
+def cpu_kv_budget(tokens, rows, context, layers, heads, dim, itemsize, limit):
+    """Bound the tensor payload of retained KV, rows and forward temporaries."""
+    component = heads * dim * itemsize
+    padded = _pad64(context)
+    sizes = {
+        "retained_bytes": 2 * (tokens + 1) * layers * component,
+        "execution_row_bytes": 2 * rows * padded * layers * component,
+        # One blocking D2H component at a time. Include int64 batch mappings,
+        # saved mappings and index conversion workspace.
+        "copy_buffer_bytes": context * component + 32 * rows * context,
+    }
+    sizes["total_cpu_kv_bytes"] = sum(sizes.values())
+    if sizes["total_cpu_kv_bytes"] > limit:
+        raise ValueError(
+            f"DirectKV CPU KV needs {sizes['total_cpu_kv_bytes']} bytes, budget is "
+            f"{limit}. Reduce --max-total-tokens, --max-running-requests or "
+            "--context-length, or raise DIRECTKV_CPU_KV_MAX_BYTES."
+        )
+    return sizes
