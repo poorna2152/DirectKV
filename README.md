@@ -124,7 +124,7 @@ Keep this venv active for every subsequent step.
 
 ```bash
 # DirectKV / Pie backend
-pip install sglang[all]==0.4.9.post6
+python3 -m pip install 'sglang[all]==0.4.9.post6'
 
 # Neo / SwiftLLM (skip on x86; use --skip-neo in later steps)
 pip install -e $WORKSPACE/baseline/neo/
@@ -683,3 +683,44 @@ three use the same HBM profiling fraction. The request CSV records agent
 completion time, TTFT, time per output token, and reused prefix tokens.
 The per-level `backend_stats_*.json` records backend selections, kernel
 calls, KV copy bytes, and SDPA staging bytes.
+
+## Open-SWE prefix-cache benchmark on GH200
+
+Run these commands from this checkout in a host terminal on `hopper1`.
+The server launcher uses the existing ARM64 DirectKV Singularity image
+and local OPT-6.7B weights. It patches a writable copy of SGLang inside
+the container. The benchmark runner starts and stops each server itself.
+Stop any server already on port `30080` or choose another port.
+
+If you haven't downloaded the Open-SWE sample, run
+`bash ./setup_open_swe_dataset.sh` once. It pins the dataset revision and
+downloads one Parquet shard from the `v2.0` `claudecode` split.
+
+```bash
+source "${SMOKE_DIR:-$HOME/directkv-open-swe-smoke}/venv/bin/activate"
+python -m pip install 'transformers==4.54.0' matplotlib
+bash ./benchmark_open_swe.sh
+```
+
+For a quick pass on a different port:
+
+```bash
+SMOKE_PORT=30081 SMOKE_TRIALS=2 SMOKE_WARMUPS=1 bash ./benchmark_open_swe.sh
+```
+
+The runner prepares `open_swe_smoke.jsonl` if needed and uses the same
+saved request pair for all configurations. A1 contains the recorded
+system and user history. A2 appends the recorded assistant tool call
+and result as prompt text. Each trial adds a shared leading token to
+isolate the pair from earlier trials. The runner defaults to two warmup
+trials and ten measured trials per configuration.
+
+The runner benchmarks fixed DirectKV with caching off and on first,
+then fixed Triton and adaptive with caching on. Set
+`ADAPTIVE_GPU_KV_TOKENS` to override the adaptive GPU slot cap of 1024.
+The results directory printed at startup contains per-run server logs
+and CSVs, plus two plots of A2 end-to-end latency and cached prompt tokens:
+
+- `open_swe_prefix_cache.png` compares DirectKV cache off and on.
+- `open_swe_backends.png` compares fixed Triton, fixed DirectKV, and
+  adaptive with caching enabled.

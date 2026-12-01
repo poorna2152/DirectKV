@@ -64,6 +64,15 @@ def adaptive_patches(root, model_runner, scheduler):
 """)
     marker = '                "aiter",\n'
     replace_once(server_args, marker, '                "adaptive",\n' + marker)
+    marker = '                "aiter",\n                "cutlass_mla",\n'
+    replace_once(
+        server_args,
+        marker,
+        '                "aiter",\n'
+        '                "directkv",\n'
+        '                "directkv-smpv2",\n'
+        '                "cutlass_mla",\n',
+    )
     marker = '        parser.add_argument(\n            "--attention-backend",\n'
     replace_once(server_args, marker, """        parser.add_argument("--adaptive-force", choices=["triton", "directkv"], help="Default path for adaptive requests.")
         parser.add_argument("--adaptive-gpu-kv-tokens", type=int, help="Physical GPU KV token capacity for adaptive mode.")

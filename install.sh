@@ -20,7 +20,7 @@
 # Prerequisites:
 #   Activate the ae_python virtualenv before running this script:
 #     source /path/to/ae_python/bin/activate
-#   pip install sglang[all]==0.4.9.post6
+#   python3 -m pip install 'sglang[all]==0.4.9.post6'
 #   pip install pybind11 numpy transformers
 #
 # CUTLASS headers (required to compile the CUDA kernel):
@@ -31,8 +31,34 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SITE=$(python3 -c "import sys, site; print(site.getsitepackages()[0] if sys.prefix != sys.base_prefix else site.getusersitepackages())")
-mkdir -p "$SITE"
+SITE=$(python3 - <<'PYEOF'
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
+import sys
+
+try:
+    sglang = distribution("sglang")
+except PackageNotFoundError:
+    sys.exit(
+        f"SGLang is missing from {sys.executable}. Activate the DirectKV environment "
+        "and run: python3 -m pip install 'sglang[all]==0.4.9.post6'"
+    )
+
+if sglang.version != "0.4.9.post6":
+    sys.exit(
+        f"DirectKV requires SGLang 0.4.9.post6. Found {sglang.version} "
+        f"in {sys.executable}. Activate an environment with the required version."
+    )
+
+site = Path(sglang.locate_file("")).resolve()
+if not (site / "sglang/srt/model_executor/model_runner.py").is_file():
+    sys.exit(
+        f"SGLang package files are missing from {site}. Install the pinned SGLang "
+        "wheel in the DirectKV environment before running this script."
+    )
+print(site)
+PYEOF
+)
 python3 "$REPO/directkv/patch_sglang.py" "$SITE"
 
 echo "[0/4] Creating helper .pth files for Neo and FlexGen..."
@@ -87,29 +113,6 @@ cp "$REPO/directkv/directkv_pool.py"         "$SITE/sglang/srt/mem_cache/"
 cp "$REPO/directkv/directkv_request_pool.py" "$SITE/sglang/srt/layers/attention/"
 cp "$REPO/baseline/pie/kv_cache_offload.py"   "$SITE/sglang/srt/layers/"
 cp "$REPO/directkv/opt_model.py"             "$SITE/sglang/srt/models/opt.py"
-
-echo "[3b/4] Patching sglang server_args to add directkv to --attention-backend choices..."
-SERVER_ARGS="$SITE/sglang/srt/server_args.py"
-if [ -f "$SERVER_ARGS" ]; then
-    python3 - <<'PYEOF' "$SERVER_ARGS"
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-txt = p.read_text()
-marker = '"aiter",'
-if '"directkv"' not in txt:
-    new_block = '"aiter",\n                "directkv",\n                "directkv-smpv2",'
-    txt2 = txt.replace(marker, new_block, 1)
-    if txt2 == txt:
-        print(f"  WARN: could not find insertion point in {p}")
-    else:
-        p.write_text(txt2)
-        print("  server_args.py patched: directkv / directkv-smpv2 added to choices")
-else:
-    print("  server_args.py already patched")
-PYEOF
-else
-    echo "  WARN: $SERVER_ARGS not found — skipping argparse patch"
-fi
 
 echo "[3c/4] Installing sgl-kernel ABI compatibility stub (PyTorch 2.7 / sgl-kernel 0.3.x mismatch)..."
 SGL_KERNEL_INIT="$SITE/sgl_kernel/__init__.py"
