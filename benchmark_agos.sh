@@ -11,6 +11,8 @@ to install the branch before running. Optional settings:
   AGOS_AGENTS=8  AGOS_GPU_KV_TOKENS=1024  AGOS_PORT=30001
   AGOS_OUTPUT_TOKENS=20  AGOS_STARTUP_TIMEOUT=900
   AGOS_OUTPUT_ROOT=.  AGOS_DRIVER=../LLM_Memory_Management/opt_agent_bench_v2.py
+  AGOS_REPEATS=1 (rotate mode order each repeat)
+  AGOS_ACTIVATION=off|only|before (GH200 pytest smoke, off by default)
 USAGE
   exit 0
 fi
@@ -51,6 +53,41 @@ output_root="${AGOS_OUTPUT_ROOT:-$PWD}"
 mkdir -p "$output_root"
 results="$(mktemp -d "$output_root/agos-benchmark.XXXXXX")"
 printf 'Results and server logs: %s\n' "$results"
+repeats="${AGOS_REPEATS:-1}"
+[[ "$repeats" =~ ^[1-9][0-9]*$ ]] || { echo "AGOS_REPEATS must be positive" >&2; exit 2; }
+activation="${AGOS_ACTIVATION:-off}"
+case "$activation" in
+  off|only|before) ;;
+  *) echo "AGOS_ACTIVATION must be off, only, or before" >&2; exit 2 ;;
+esac
+export AGOS_DIAGNOSTICS=1
+run_id="$(basename "$results")"
+{
+  printf 'run_id=%s\nmodel=%s\nagents=%s\nseed=42\noutput_tokens=%s\n' \
+    "$run_id" "$model" "$agents" "$output_tokens"
+  printf 'directkv=%s\nworkload_driver=%s\nimage=%s\n' \
+    "${AGOS_DIRECTKV_REV:-$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unavailable)}" \
+    "${AGOS_DRIVER_REV:-$(git -C "$(dirname "$driver")" rev-parse HEAD 2>/dev/null || echo unavailable)}" \
+    "${AGOS_IMAGE_PATH:-unspecified}"
+  printf 'repeats=%s\ninitial_order=%s\nactivation=%s\n' "$repeats" "$*" "$activation"
+} >"$results/run.txt"
+if [[ "$activation" != off ]]; then
+  export AGOS_RUN_ID="$run_id-activation"
+  export AGOS_ACTIVATION_LOG_DIR="$results/activation"
+  mkdir -p "$AGOS_ACTIVATION_LOG_DIR"
+  DIRECTKV_RUN_GH200_TESTS=1 python3 -m pytest -q "$repo/tests/test_directkv_adaptive_gpu.py" \
+    -k 'test_tool_policy_' --junitxml="$AGOS_ACTIVATION_LOG_DIR/results.xml" \
+    2>&1 | tee "$AGOS_ACTIVATION_LOG_DIR/pytest.log"
+  python3 - "$AGOS_ACTIVATION_LOG_DIR/results.xml" <<'PY'
+import sys
+from xml.etree import ElementTree
+
+cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
+if len(cases) != 3 or any(case.find("skipped") is not None for case in cases):
+    sys.exit("Activation checks did not execute all three cases")
+PY
+  [[ "$activation" != only ]] || exit 0
+fi
 python3 "$driver" --make-plan --plan "$results/workload.csv" --agents "$agents" \
   --tool-steps 3 --durations 1 9 28 --seed 42
 
@@ -70,7 +107,8 @@ trap stop_server EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for mode in "$@"; do
+run_case() {
+  local mode="$1" repeat="$2" position="$3"
   if curl --noproxy '*' -s --max-time 2 -o /dev/null "$base/health"; then
     printf 'An HTTP server is already listening on port %s. Set AGOS_PORT to a free port.\n' "$port" >&2
     exit 1
@@ -78,14 +116,19 @@ for mode in "$@"; do
   # Give repeated mode arguments their own output directory.
   case_dir="$(mktemp -d "$results/$mode.XXXXXX")"
   log="$case_dir/server.log"
+  export AGOS_RUN_ID="$run_id-$repeat-$position-$mode"
+  printf '%s\t%s\t%s\t%s\n' "$repeat" "$position" "$mode" "$case_dir" >>"$results/order.tsv"
   printf '\nStarting %s. Server log: %s\n' "$mode" "$log"
-  setsid python3 -m sglang.launch_server \
+  local -a server=(python3 -m sglang.launch_server
     --model-path "$model" --host 127.0.0.1 --port "$port" \
     --attention-backend adaptive --agos-policy "$mode" \
     --dtype bfloat16 --page-size 1 --disable-cuda-graph --disable-overlap-schedule \
     --max-total-tokens 6144 --max-running-requests 8 \
     --adaptive-gpu-kv-tokens "$gpu_slots" --context-length 1024 \
-    --chunked-prefill-size 256 --enable-metrics >"$log" 2>&1 &
+    --chunked-prefill-size 256 --random-seed 42 --enable-metrics)
+  printf '%q ' "${server[@]}" >"$case_dir/server_command.txt"
+  printf '\n' >>"$case_dir/server_command.txt"
+  setsid "${server[@]}" >"$log" 2>&1 &
   server_pid=$!
   deadline=$((SECONDS + startup_timeout))
   until curl --noproxy '*' -fs --max-time 2 -o /dev/null "$base/v1/models" &&
@@ -97,23 +140,23 @@ for mode in "$@"; do
     fi
     sleep 1
   done
+  curl --noproxy '*' -fsS --max-time 30 "$base/get_server_info" >"$case_dir/after_warmup.json"
+  printf '%s\n' "$AGOS_RUN_ID" >"$case_dir/run_id.txt"
 
   python3 "$driver" --plan "$results/workload.csv" --tool-events \
     --url "$base" --label "$mode" --out "$case_dir/requests.csv" \
     --prefix-repeats 15 --max-new-tokens "$output_tokens" \
     2>&1 | tee "$case_dir/client.log"
   curl --noproxy '*' -fsS --max-time 30 "$base/get_server_info" >"$case_dir/server_info.json"
-  python3 - "$case_dir/requests.csv" "$agents" <<'PY'
-import csv
-import sys
-
-with open(sys.argv[1], newline="") as stream:
-    rows = list(csv.DictReader(stream))
-expected = 4 * int(sys.argv[2])
-successful = sum(row["status"] == "ok" for row in rows)
-if len(rows) != expected or successful != expected:
-    sys.exit(f"Expected {expected} successful requests, got {successful} of {len(rows)}. See {sys.argv[1]}.")
-PY
   stop_server
+  python3 "$repo/summarize_agos.py" "$results" "$case_dir" "$mode" "$agents" "$activation"
+}
+
+modes=("$@")
+for ((repeat=0; repeat<repeats; repeat++)); do
+  for ((position=0; position<${#modes[@]}; position++)); do
+    index=$(( (repeat + position) % ${#modes[@]} ))
+    run_case "${modes[$index]}" "$((repeat + 1))" "$((position + 1))"
+  done
 done
 printf '\nFinished. Results: %s\n' "$results"

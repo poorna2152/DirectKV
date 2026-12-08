@@ -114,10 +114,13 @@ def test_active_gpu_reservations_and_eviction(servers):
     assert final["gpu_free_slots"] + final["gpu_resident_slots"] == final["gpu_capacity_slots"]
     assert final["adaptive_active_requests"] == 0
 
-def test_tool_policy_reuse_after_proactive_demotion():
+@pytest.mark.parametrize("mode,expected_backend", [
+    ("tool_offload", "triton"), ("tool_aware", "directkv"),
+])
+def test_tool_policy_reuse_after_proactive_demotion(mode, expected_backend):
     with run_server(backend="triton", disable=True) as cold:
         with run_server(backend="adaptive", extra_args=(
-            "--adaptive-gpu-kv-tokens", "256", "--agos-policy", "tool_aware",
+            "--adaptive-gpu-kv-tokens", "256", "--agos-policy", mode,
             "--agos-hbm-pressure", "0.5", "--agos-cpu-fraction", "0.25",
         )) as adaptive:
             agent = "oracle-test"
@@ -126,6 +129,8 @@ def test_tool_policy_reuse_after_proactive_demotion():
                                       agos={"agent_id": agent, "round": 0})
             before = adaptive.stats()
             assert before["selected_triton"] == 1
+            assert before["agos_registered_turns"] == before["agos_prefixes_published"] == 1
+            assert before["gpu_resident_slots"] >= len(source)
             event = {"agent_id": agent, "round": 0, "completed_request_id": "oracle-round-0",
                      "tool_call_id": "oracle-tool"}
             with adaptive.open("/agos/tool_event", dict(
@@ -142,7 +147,11 @@ def test_tool_policy_reuse_after_proactive_demotion():
             else:
                 pytest.fail("Tool-start notification did not demote cached KV")
             reclaimed = diff(before, demoted, "agos_reclaimed_slots")
+            assert diff(before, demoted, "agos_tool_events_applied_waiting") == 1
+            assert diff(before, demoted, "agos_offload_decisions_eligible") >= 1
             assert diff(before, demoted, "gpu_to_cpu_bytes") == reclaimed * 32 * 2 * 32 * 128 * 2
+            assert diff(before, demoted, "cpu_valid_slots") == reclaimed
+            assert diff(before, demoted, "gpu_free_slots") == reclaimed
             assert demoted["execution_rows_in_use"] == 0
             assert 0 < reclaimed < len(source)
             with adaptive.open("/agos/tool_event", dict(event, event="tool_end")):
@@ -150,14 +159,46 @@ def test_tool_policy_reuse_after_proactive_demotion():
             # Competing cached work raises pressure before the agent returns.
             adaptive.generate(prompt(32, 3051), force="triton")
             previous = adaptive.stats()
+            assert diff(demoted, previous, "selected_triton") == 1
+            assert diff(before, previous, "agos_tool_events_applied_tool_end") == 1
             target = source + [x[1] for x in first["meta_info"]["output_token_logprobs"]]
             target += prompt(10, 3052)
             actual = adaptive.generate(target, rid="oracle-round-1",
                                        agos={"agent_id": agent, "round": 1})
             after = adaptive.stats()
             assert actual["meta_info"]["cached_tokens"] == len(source) + 3
-            assert diff(previous, after, "selected_directkv") == 1
-            assert diff(previous, after, "agos_heuristic_directkv_admissions") == 1
-            assert diff(previous, after, "prefill_computed_tokens") == len(target) - len(source) - 3
-            assert after["cpu_valid_slots"] > demoted["cpu_valid_slots"]
+            assert diff(previous, after, f"selected_{expected_backend}") == 1
+            assert diff(previous, after, "agos_heuristic_directkv_admissions") == (mode == "tool_aware")
+            if mode == "tool_aware":
+                assert diff(previous, after, "agos_heuristic_selection_attempts") >= 1
+            counter = "prefill_computed_tokens" if mode == "tool_aware" else "triton_prefill_computed_tokens"
+            assert diff(previous, after, counter) == len(target) - len(source) - 3
             compare_logits(actual, cold.generate(target))
+
+
+def test_tool_policy_short_tool_keeps_gpu_prefix():
+    with run_server(backend="adaptive", extra_args=(
+        "--adaptive-gpu-kv-tokens", "256", "--agos-policy", "tool_offload",
+        "--agos-hbm-pressure", "0.5",
+    )) as adaptive:
+        adaptive.generate(prompt(180, 3070), rid="short-round-0",
+                          agos={"agent_id": "short-test", "round": 0})
+        before = adaptive.stats()
+        assert before["gpu_resident_slots"] >= 180
+        with adaptive.open("/agos/tool_event", {
+            "event": "tool_start", "agent_id": "short-test", "round": 0,
+            "completed_request_id": "short-round-0", "tool_call_id": "short-tool",
+            "tool_type": "simulated_wait", "expected_tool_duration_s": 1,
+        }) as response:
+            assert response.status == 202
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            after = adaptive.stats()
+            if diff(before, after, "agos_offload_decisions_short_remaining") == 1:
+                break
+            sleep(0.05)
+        else:
+            pytest.fail("Short tool event never reached the residency decision")
+        assert diff(before, after, "agos_tool_events_applied_waiting") == 1
+        assert diff(before, after, "agos_reclaimed_slots") == 0
+        assert diff(before, after, "gpu_resident_slots") == 0

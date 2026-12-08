@@ -2,6 +2,8 @@
 
 from copy import copy
 from dataclasses import replace
+import os
+from time import monotonic
 from types import SimpleNamespace
 
 import torch
@@ -14,6 +16,8 @@ from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 class AdaptiveAttentionBackend(AttentionBackend):
     def __init__(self, runner):
         super().__init__()
+        self.diagnostics = os.environ.get("AGOS_DIAGNOSTICS") == "1"
+        self.mode = runner.server_args.agos_policy
         self.tiers = runner.token_to_kv_pool.adaptive
         self.directkv = DirectKVPrefixBackend(runner)
         physical_runner = copy(runner)
@@ -45,11 +49,26 @@ class AdaptiveAttentionBackend(AttentionBackend):
         self.backend = tiers.current_backend
         self.last_layer = tiers.layers.stop - 1
         self.batch = batch
+        if self.diagnostics:
+            started = monotonic()
+            before_d2h = tiers.stats["gpu_to_cpu_bytes"]
+            before_h2d = tiers.stats["cpu_to_gpu_bytes"]
         if self.backend == "directkv":
             tiers.ensure_cpu(prefix, release_idle=True)
             self.impl = self.directkv
         else:
             physical = tiers.prepare_gpu(prefix, self.suffix)
+        if self.diagnostics:
+            elapsed = monotonic() - started
+            d2h = tiers.stats["gpu_to_cpu_bytes"] - before_d2h
+            h2d = tiers.stats["cpu_to_gpu_bytes"] - before_h2d
+            if d2h or h2d or elapsed >= 1:
+                from directkv_tool_policy import trace
+
+                trace("migration", self.mode, monotonic(), backend=self.backend,
+                      requests=tiers.current_reqs, forward_mode=str(batch.forward_mode),
+                      d2h_bytes=d2h, h2d_bytes=h2d, elapsed_s=elapsed)
+        if self.backend == "triton":
             for index, row in zip(indices, mappings):
                 self.physical_table[index, :len(row)] = torch.tensor(
                     [physical[slot] for slot in row], dtype=torch.int32,

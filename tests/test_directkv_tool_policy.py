@@ -5,12 +5,15 @@ import importlib
 import logging
 from pathlib import Path
 import sys
+import tempfile
+from typing import List
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from directkv import directkv_tool_policy as tool
+from directkv.patch_sglang import tool_ingress_patches
 
 
 class ToolPolicyTest(unittest.TestCase):
@@ -141,6 +144,7 @@ class ToolPolicyTest(unittest.TestCase):
         self.assertFalse(self.copies)
         self.p.reset()
         self.p.arrival(self.req)
+        self.completed()
         self.event()
         req = self.request(1, fallback=True)
         self.p.arrival(req)  # arrival cancels a pending action
@@ -156,6 +160,113 @@ class ToolPolicyTest(unittest.TestCase):
         self.p.tick()
         self.assertFalse(self.copies)
         self.assertEqual(len(self.t.gpu_slots), 4)
+
+    def test_patched_native_queue_and_legacy_upgrade(self):
+        # Exercise the generated wrappers on the pinned single-request and
+        # bulk ingress signatures without importing a GPU scheduler.
+        source = """class Scheduler:
+    def handle_generate_request(self, req):
+        return self._add_request_to_queue(req)
+    def _add_request_to_queue(self, req: Req):
+        self.waiting_queue.append(req)
+        return req
+    def _extend_requests_to_queue(self, reqs: List[Req], is_retracted: bool = False):
+        if not is_retracted and self.adaptive_kv is not None and self.adaptive_kv.tool_policy is not None:
+            for req in reqs:
+                self.adaptive_kv.tool_policy.arrival(req)
+        self.waiting_queue.extend(reqs)
+    def abort_request(self, indexes):
+        for i in indexes:
+            req = self.waiting_queue.pop(i)
+    def admit_example(self, req, adder, decision, res):
+        for _ in (0,):
+            if self.adaptive_kv is not None and req in adder.can_run_list:
+                self.adaptive_kv.admit(req, decision)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scheduler.py"
+            path.write_text(source)
+            tool_ingress_patches(path)
+            patched = path.read_text()
+            tool_ingress_patches(path)
+            self.assertEqual(patched, path.read_text())
+        namespace = {"Req": object, "List": List}
+        exec(patched, namespace)
+        scheduler = namespace["Scheduler"]()
+        scheduler.waiting_queue = self.s.waiting_queue
+        scheduler.adaptive_kv = self.controller
+        self.p.reset()
+        ordinary = self.request(0)
+        untagged = self.request(0)
+        untagged.sampling_params.custom_params = {}
+        self.assertIs(scheduler.handle_generate_request(ordinary), ordinary)
+        self.assertIs(scheduler.handle_generate_request(untagged), untagged)
+        self.assertEqual(self.t.stats["agos_registered_turns"], 1)
+        self.event()
+        self.assertEqual(self.t.stats["agos_tool_events_applied_pending_publication"], 1)
+        state = self.p.agents["agent"]
+        scheduler._extend_requests_to_queue([ordinary], is_retracted=True)
+        scheduler._extend_requests_to_queue([ordinary])
+        self.assertIs(self.p.agents["agent"], state)
+        self.assertEqual(state.phase, "waiting")
+        self.assertEqual(self.t.stats["agos_registered_turns"], 1)
+        scheduler.abort_request([0])
+        self.assertTrue(state.ended)
+        self.assertEqual(state.key, ())
+        self.assertNotIn("agent", self.p.waiting)
+        other = self.request(0)
+        other.rid = "other-0"
+        other.sampling_params.custom_params["agos"]["agent_id"] = "other"
+        scheduler._extend_requests_to_queue([other])
+        self.assertEqual(self.t.stats["agos_registered_agents"], 2)
+        self.assertEqual(self.p.agents["other"].rid, other.rid)
+
+    def test_event_correlation_records(self):
+        base = dict(event="tool_start", agent_id="agent", round=0,
+                    tool_call_id="tool", completed_request_id=self.req.rid,
+                    expected_tool_duration_s=30, tool_type="search")
+        self.p.event(dict(base, agent_id="unknown"))
+        self.p.event(dict(base, round=2))
+        self.p.event(dict(base, completed_request_id="wrong"))
+        self.p.event(dict(base, event="tool_end"))
+        self.p.event(base)
+        self.completed()
+        following = self.request(1, fallback=True)
+        self.p.arrival(following)
+        self.p.event(base)
+        self.assertFalse(hasattr(following, "_agos_return"))
+        for reason in ("unknown_agent", "future_turn", "request_mismatch",
+                       "end_before_start", "duplicate_or_ended_start", "stale_turn"):
+            self.assertEqual(self.t.stats[f"agos_tool_events_ignored_{reason}"], 1)
+        self.assertEqual(self.t.stats["agos_tool_events_received"], 6)
+
+    def test_cpu_only_and_pinned_have_no_reclaims(self):
+        self.completed()
+        self.t.cpu_valid.update({1, 2, 3, 4})
+        self.gpu(1, 2, 3, 4)
+        self.t.active["reader"] = self.tiers_module.Reservation("triton", 4, {1, 2, 3, 4})
+        self.event()
+        self.p.tick()
+        self.assertEqual(self.t.stats["agos_offload_decisions_pinned"], 1)
+        self.assertFalse(self.copies)
+        self.t.active.clear()
+        self.p.tick()
+        self.now += 0.2
+        self.p.tick()
+        self.assertEqual(self.t.stats["agos_reclaimed_slots"], 1)
+        self.assertFalse(self.copies)
+
+        self.p.reset()
+        self.p.arrival(self.req)
+        self.completed()
+        for slot in (1, 2, 3, 4):
+            self.t.release_gpu(slot)
+        self.gpu(5, 6, 7, 8)
+        self.event()
+        self.p.tick()
+        self.assertEqual(self.t.stats["agos_offload_decisions_already_cpu"], 1)
+        self.assertEqual(self.t.stats["agos_offloads_noop"], 1)
+        self.assertFalse(self.copies)
 
     def test_failure_keeps_gpu_copy(self):
         self.completed()
@@ -209,6 +320,8 @@ class ToolPolicyTest(unittest.TestCase):
         self.t.active.clear()
         self.assertIsNone(baseline.tool_policy)
         self.assertEqual(baseline.choose(req)[0], "triton")
+        baseline.tool_event({"agent_id": "agent", "round": 1, "event": "session_end"})
+        self.assertEqual(self.t.stats["agos_tool_events_ignored_capacity"], 1)
 
     def test_input_validation(self):
         for duration in [float("nan"), float("inf"), -1, True, "2"]:

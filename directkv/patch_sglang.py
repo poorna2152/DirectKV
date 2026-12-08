@@ -182,7 +182,7 @@ def tool_policy_patches(root, scheduler):
 """ + marker)
 
     marker = "    def process_input_requests(self, recv_reqs: List):\n        for recv_req in recv_reqs:\n"
-    replace_once(scheduler, marker, """    def process_input_requests(self, recv_reqs: List):
+    old_dispatch = """    def process_input_requests(self, recv_reqs: List):
         from directkv_tool_policy import ToolEvent
 
         for recv_req in recv_reqs:
@@ -190,12 +190,14 @@ def tool_policy_patches(root, scheduler):
                 if self.adaptive_kv is not None and self.adaptive_kv.tool_policy is not None:
                     self.adaptive_kv.tool_policy.event(recv_req.payload)
                 continue
-""")
-    marker = "    def _extend_requests_to_queue(self, reqs: List[Req], is_retracted: bool = False):\n"
-    replace_once(scheduler, marker, marker + """        if not is_retracted and self.adaptive_kv is not None and self.adaptive_kv.tool_policy is not None:
-            for req in reqs:
-                self.adaptive_kv.tool_policy.arrival(req)
-""")
+"""
+    new_dispatch = old_dispatch.replace(
+        "if self.adaptive_kv is not None and self.adaptive_kv.tool_policy is not None:",
+        "if self.adaptive_kv is not None:",
+    ).replace("self.adaptive_kv.tool_policy.event(", "self.adaptive_kv.tool_event(")
+    replace_once(scheduler, old_dispatch if old_dispatch in scheduler.read_text() else marker,
+                 new_dispatch)
+    tool_ingress_patches(scheduler)
 
     http = root / "entrypoints" / "http_server.py"
     marker = '@app.api_route("/generate", methods=["POST", "PUT"])\n'
@@ -213,6 +215,33 @@ async def agos_tool_event(event: dict):
 
 
 """ + marker)
+
+
+def tool_ingress_patches(scheduler):
+    marker = "    def _add_request_to_queue(self, req: Req):\n"
+    replace_once(scheduler, marker, marker + """        if self.adaptive_kv is not None:
+            self.adaptive_kv.arrival(req, "_add_request_to_queue")
+""")
+    marker = "    def _extend_requests_to_queue(self, reqs: List[Req], is_retracted: bool = False):\n"
+    old_hook = """        if not is_retracted and self.adaptive_kv is not None and self.adaptive_kv.tool_policy is not None:
+            for req in reqs:
+                self.adaptive_kv.tool_policy.arrival(req)
+"""
+    hook = """        if self.adaptive_kv is not None:
+            for req in reqs:
+                self.adaptive_kv.arrival(req, "_extend_requests_to_queue", is_retracted)
+"""
+    # Upgrade an installed copy as well as a pristine wheel.
+    original = marker + old_hook if marker + old_hook in scheduler.read_text() else marker
+    replace_once(scheduler, original, marker + hook)
+    marker = "            req = self.waiting_queue.pop(i)\n"
+    replace_once(scheduler, marker, marker + """            if self.adaptive_kv is not None:
+                self.adaptive_kv.aborted(req)
+""")
+    marker = "            if self.adaptive_kv is not None and req in adder.can_run_list:\n                self.adaptive_kv.admit(req, decision)\n"
+    replace_once(scheduler, marker, marker + """            elif self.adaptive_kv is not None:
+                self.adaptive_kv.prefill_deferred(req, res)
+""")
 
 
 if __name__ == "__main__":

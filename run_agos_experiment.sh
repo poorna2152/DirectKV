@@ -73,7 +73,7 @@ exec bash benchmark_agos.sh "$@"'
 # Forward the benchmark settings that were set on the host.
 passthrough=()
 for name in AGOS_AGENTS AGOS_GPU_KV_TOKENS AGOS_PORT AGOS_OUTPUT_TOKENS \
-            AGOS_STARTUP_TIMEOUT AGOS_SKIP_INSTALL; do
+            AGOS_STARTUP_TIMEOUT AGOS_SKIP_INSTALL AGOS_REPEATS AGOS_ACTIVATION; do
   [[ -n ${!name:-} ]] && passthrough+=(--env "$name=${!name}")
 done
 
@@ -95,6 +95,9 @@ echo "Results will be written under $results"
   --env DIRECTKV_OPT_MODEL=/workspace/model \
   --env AGOS_OUTPUT_ROOT=/workspace/results \
   --env AGOS_HOST_RUNTIME="$runtime" \
+  --env AGOS_DIRECTKV_REV="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unavailable)" \
+  --env AGOS_DRIVER_REV="$(git -C "$bench_root" rev-parse HEAD 2>/dev/null || echo unavailable)" \
+  --env AGOS_IMAGE_PATH="$image" \
   --env HF_HOME=/workspace/runtime/cache/huggingface \
   --env XDG_CACHE_HOME=/workspace/runtime/cache \
   --env TORCH_EXTENSIONS_DIR=/workspace/runtime/cache/torch_extensions \

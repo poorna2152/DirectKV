@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 import logging
+import os
+import time
 
 import torch
 
@@ -31,6 +33,9 @@ class AdaptiveScheduler:
         self.backend = None
         self.preference = "triton"
         self.tool_policy = None
+        self.diagnostics = os.environ.get("AGOS_DIAGNOSTICS") == "1"
+        self.last_progress = 0
+        self.batch_started = None
         if hasattr(scheduler.server_args, "agos_policy"):
             from directkv_tool_policy import ToolPolicy, validate_config
 
@@ -43,7 +48,9 @@ class AdaptiveScheduler:
                     cache_finished_req(req)
                     # Eager page-size-one RadixCache inserts precisely this key.
                     # The final emitted token has not been processed by attention.
-                    if (req.sampling_params.custom_params or {}).get("agos"):
+                    if self.is_aborted(req):
+                        self.aborted(req)
+                    elif (req.sampling_params.custom_params or {}).get("agos"):
                         self.tool_policy.finish(req, tuple((req.origin_input_ids + req.output_ids)[:-1]))
 
                 scheduler.tree_cache.cache_finished_req = cache_and_record
@@ -52,6 +59,69 @@ class AdaptiveScheduler:
                     key: value for key, value in vars(scheduler.server_args).items()
                     if key.startswith("agos_")
                 })
+
+    def trace(self, stage, **fields):
+        from directkv_tool_policy import trace
+
+        trace(stage, self.scheduler.server_args.agos_policy, time.monotonic(), **fields)
+
+    @staticmethod
+    def is_aborted(req):
+        return getattr(getattr(req, "finished_reason", None), "is_error", False)
+
+    def arrival(self, req, ingress, retracted=False):
+        if self.is_aborted(req):
+            self.aborted(req)
+            return
+        if self.diagnostics and (retracted or not hasattr(req, "_agos_enqueued_at")):
+            req._agos_enqueued_at = time.monotonic()
+            req._agos_prefill_defer = None
+            identity = (req.sampling_params.custom_params or {}).get("agos", {})
+            self.trace("enqueue", request=req.rid, agent=identity.get("agent_id"),
+                       turn=identity.get("round"), ingress=ingress, retracted=retracted,
+                       waiting=len(self.scheduler.waiting_queue), active=len(self.reqs))
+        if self.tool_policy is not None:
+            self.tool_policy.arrival(req, ingress, retracted)
+
+    def aborted(self, req):
+        if self.tool_policy is not None:
+            self.tool_policy.abort(req)
+
+    def tool_event(self, event):
+        if self.tool_policy is not None:
+            self.tool_policy.event(event)
+        else:
+            self.tiers.stats["agos_tool_events_received"] += 1
+            self.tiers.stats["agos_tool_events_ignored"] += 1
+            self.tiers.stats["agos_tool_events_ignored_capacity"] += 1
+            if self.diagnostics:
+                self.trace("tool_event_received", outcome="ignored", reason="capacity",
+                           agent=event["agent_id"], turn=event["round"], event=event["event"],
+                           request=event.get("completed_request_id"),
+                           tool_call=event.get("tool_call_id"),
+                           expected_duration_s=event.get("expected_tool_duration_s"))
+
+    def queue_age(self, req):
+        queued_at = getattr(req, "_agos_enqueued_at", None)
+        return time.monotonic() - queued_at if queued_at is not None else None
+
+    def prefill_deferred(self, req, result):
+        if self.diagnostics:
+            reason = str(result)
+            if getattr(req, "_agos_prefill_defer", None) != reason:
+                req._agos_prefill_defer = reason
+                self.trace("defer", request=req.rid, reason=reason, source="prefill_adder",
+                           cohort=self.backend, queue_age_s=self.queue_age(req))
+
+    def progress(self, stage, **fields):
+        now = time.monotonic()
+        if stage == "idle" and now - self.last_progress < 1:
+            return
+        self.last_progress = now
+        free, reclaimable, reserved, _ = self.tiers.gpu_budget(set())
+        self.trace(stage, cohort=self.backend, waiting=len(self.scheduler.waiting_queue),
+                   active=len(self.reqs), gpu_free=free, gpu_reclaimable=reclaimable,
+                   gpu_reserved=reserved, **fields)
 
     def next_batch(self, get_batch):
         s = self.scheduler
@@ -75,6 +145,8 @@ class AdaptiveScheduler:
                 return batch
             self.cohorts[backend] = Cohort(s.running_batch, None, s.chunked_req)
         self.backend = None
+        if self.diagnostics:
+            self.progress("idle", reason="no_admissible_batch" if s.waiting_queue else "no_waiting_work")
         return None
 
     def choose(self, req):
@@ -128,6 +200,15 @@ class AdaptiveScheduler:
             req._directkv_admission_state = state
             if chosen is None:
                 t.stats["deferred_admission"] += 1
+                if self.diagnostics and time.monotonic() >= getattr(req, "_agos_next_defer_log", 0):
+                    req._agos_next_defer_log = time.monotonic() + 1
+                    self.trace("defer", request=req.rid, reason="adaptive_feasibility",
+                               cohort=self.backend, queue_age_s=self.queue_age(req),
+                               logical_fits=logical_fits, cpu_fits=cpu_fits,
+                               gpu_needed=gpu_needed, gpu_free=gpu_free,
+                               gpu_reclaimable=gpu_idle, gpu_reserved=gpu_reserved,
+                               cuda_free_bytes=hbm_free, sdpa_bytes=workspace,
+                               sdpa_budget_bytes=workspace_budget)
             logger.info(
                 "Adaptive admission rid=%s selection=%s prefix=%d gpu_prefix=%d "
                 "gpu_restore=%d uncached=%d decode_reserve=%d gpu_free=%d "
@@ -146,22 +227,45 @@ class AdaptiveScheduler:
         self.reqs[req.rid] = req
         self.tiers.active[req.rid] = Reservation(backend, span, prefix)
         self.tiers.stats[f"{admission}_{backend}"] += 1
+        if self.diagnostics:
+            identity = (req.sampling_params.custom_params or {}).get("agos", {})
+            self.trace("admission", request=req.rid, agent=identity.get("agent_id"),
+                       turn=identity.get("round"), backend=backend, outcome=admission,
+                       prefix=len(prefix), queue_age_s=self.queue_age(req),
+                       waiting=len(self.scheduler.waiting_queue), active=len(self.reqs))
         returning = getattr(req, "_agos_return", None)
         if self.tool_policy is not None and returning is not None:
             if getattr(req, "_agos_preferred", False):
                 self.tiers.stats["agos_heuristic_directkv_admissions"] += 1
             self.tool_policy.log("admit", agent=returning[0], request=req.rid,
-                                 tool_call=returning[1], backend=backend, outcome=admission)
+                                 turn=req.sampling_params.custom_params["agos"]["round"],
+                                 tool_call=returning[1], backend=backend, outcome=admission,
+                                 queue_age_s=self.queue_age(req))
 
     def begin(self, batch):
+        if self.diagnostics:
+            self.batch_started = time.monotonic()
+            if self.batch_started - self.last_progress >= 1:
+                self.progress("batch_begin", batch_size=len(batch.reqs),
+                              forward_mode=str(batch.forward_mode))
         self.tiers.current_reqs = [req.rid for req in batch.reqs]
         self.tiers.current_backend = self.backend
         if any(self.tiers.active[rid].backend != self.backend for rid in self.tiers.current_reqs):
             raise RuntimeError("Adaptive scheduler created a mixed-backend batch")
 
     def end(self, batch):
+        if self.diagnostics:
+            elapsed = time.monotonic() - self.batch_started
+            phase = "decode" if batch.forward_mode.is_decode() else "prefill"
+            self.tiers.stats[f"agos_{phase}_host_batch_seconds"] += elapsed
+            self.tiers.stats[f"agos_{phase}_host_batch_count"] += 1
+            if elapsed >= 1:
+                self.progress("batch_end", batch_size=len(batch.reqs),
+                              forward_mode=str(batch.forward_mode), elapsed_s=elapsed)
         for req in batch.reqs:
             if req.finished():
+                if self.is_aborted(req):
+                    self.aborted(req)
                 self.release(req)
 
     def release(self, req):

@@ -98,7 +98,10 @@ def run_server(disable=False, backend="directkv", extra_args=()):
     ]
     if disable:
         command.append("--disable-radix-cache")
-    with tempfile.TemporaryFile() as log:
+    log_dir = os.environ.get("AGOS_ACTIVATION_LOG_DIR")
+    log_file = (tempfile.NamedTemporaryFile(dir=log_dir, prefix=f"{backend}-", suffix=".log",
+                                            delete=False) if log_dir else tempfile.TemporaryFile())
+    with log_file as log:
         env = dict(os.environ, SGLANG_ENABLE_COLOCATED_BATCH_GEN="1")
         proc = subprocess.Popen(command, stdout=log, stderr=log, env=env, start_new_session=True)
         try:
