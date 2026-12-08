@@ -1,0 +1,11 @@
+run_id=agos-benchmark.0SIbwc
+model=/workspace/model
+agents=16
+seed=42
+output_tokens=20
+directkv=b7208c79d47514d6138ef42e45e391d60d783d27
+workload_driver=db4acae70e98c4942647c8a503600aec7278979f
+image=/storage/users/poornag/llm_project/LLM_Memory_Management/DirectKV/container/directkv-arm.sif
+repeats=1
+initial_order=capacity tool_offload tool_aware
+activation=before

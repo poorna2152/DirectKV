@@ -1,0 +1,6 @@
+Backend=tool_offload model=/workspace/model agents=16
+Saved requests.csv; successful=64/64; total_wall_s=92.374
+Completed requests/s=0.693
+Agent completion_s median=41.197
+ttft_s: mean=0.806s median=0.261s
+request_s: mean=2.198s median=1.536s
