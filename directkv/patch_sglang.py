@@ -52,6 +52,7 @@ def main(site):
     )
 
     adaptive_patches(root, model_runner, scheduler)
+    tool_policy_patches(root, scheduler)
 
 
 def adaptive_patches(root, model_runner, scheduler):
@@ -160,6 +161,58 @@ def adaptive_patches(root, model_runner, scheduler):
 
             validate_adaptive_override(sampling_params)
 """)
+
+def tool_policy_patches(root, scheduler):
+    args = root / "server_args.py"
+    marker = "    adaptive_hbm_headroom_bytes: int = 256 * 1024**2\n"
+    replace_once(args, marker, marker + """    agos_policy: str = "capacity"
+    agos_hbm_pressure: float = 0.80
+    agos_min_idle_s: float = 2.0
+    agos_cpu_fraction: float = 0.80
+    agos_short_output_tokens: int = 32
+    agos_session_ttl_s: float = 600.0
+""")
+    marker = '        parser.add_argument("--adaptive-force", choices=["triton", "directkv"], help="Default path for adaptive requests.")\n'
+    replace_once(args, marker, """        parser.add_argument("--agos-policy", choices=["capacity", "tool_offload", "tool_aware"], default=ServerArgs.agos_policy)
+        parser.add_argument("--agos-hbm-pressure", type=float, default=ServerArgs.agos_hbm_pressure)
+        parser.add_argument("--agos-min-idle-s", type=float, default=ServerArgs.agos_min_idle_s)
+        parser.add_argument("--agos-cpu-fraction", type=float, default=ServerArgs.agos_cpu_fraction)
+        parser.add_argument("--agos-short-output-tokens", type=int, default=ServerArgs.agos_short_output_tokens)
+        parser.add_argument("--agos-session-ttl-s", type=float, default=ServerArgs.agos_session_ttl_s)
+""" + marker)
+
+    marker = "    def process_input_requests(self, recv_reqs: List):\n        for recv_req in recv_reqs:\n"
+    replace_once(scheduler, marker, """    def process_input_requests(self, recv_reqs: List):
+        from directkv_tool_policy import ToolEvent
+
+        for recv_req in recv_reqs:
+            if isinstance(recv_req, ToolEvent):
+                if self.adaptive_kv is not None and self.adaptive_kv.tool_policy is not None:
+                    self.adaptive_kv.tool_policy.event(recv_req.payload)
+                continue
+""")
+    marker = "    def _extend_requests_to_queue(self, reqs: List[Req], is_retracted: bool = False):\n"
+    replace_once(scheduler, marker, marker + """        if not is_retracted and self.adaptive_kv is not None and self.adaptive_kv.tool_policy is not None:
+            for req in reqs:
+                self.adaptive_kv.tool_policy.arrival(req)
+""")
+
+    http = root / "entrypoints" / "http_server.py"
+    marker = '@app.api_route("/generate", methods=["POST", "PUT"])\n'
+    replace_once(http, marker, """@app.post("/agos/tool_event", status_code=202)
+async def agos_tool_event(event: dict):
+    from directkv_tool_policy import ToolEvent, validate_tool_event
+
+    try:
+        validate_tool_event(event)
+    except ValueError as exc:
+        return _create_error_response(exc)
+    manager = _global_state.tokenizer_manager
+    manager.send_to_scheduler.send_pyobj(ToolEvent(event))
+    return {"enqueued": True}
+
+
+""" + marker)
 
 
 if __name__ == "__main__":

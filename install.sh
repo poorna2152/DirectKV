@@ -74,6 +74,7 @@ fi
 echo "[1/4] Copying startup hook and env..."
 cp "$REPO/directkv/directkv_startup.pth"    "$SITE/"
 cp "$REPO/directkv/directkv_startup_hook.py" "$SITE/"
+cp "$REPO/directkv/directkv_tool_policy.py" "$SITE/"
 
 # Create env pth: set DIRECTKV_SMPV2_KERNEL_SRC and CUTLASS_INCLUDE_DIR defaults
 CUTLASS_GUESS=$(python3 -c "

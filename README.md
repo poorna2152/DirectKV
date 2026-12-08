@@ -724,3 +724,124 @@ and CSVs, plus two plots of A2 end-to-end latency and cached prompt tokens:
 - `open_swe_prefix_cache.png` compares DirectKV cache off and on.
 - `open_swe_backends.png` compares fixed Triton, fixed DirectKV, and
   adaptive with caching enabled.
+
+## AgOS oracle tool-aware KV policy
+
+Select `--attention-backend adaptive` and one of `--agos-policy capacity`
+(default), `tool_offload`, or `tool_aware`. All three run the same radix-enabled
+runtime. Capacity mode acknowledges tool events for workload comparability
+and leaves the existing admission decision intact. Tool-offload mode adds
+proactive migration. Tool-aware mode also adds a DirectKV preference when
+both backends fit, the request is returning from a known tool call, the
+matched prefix is nonempty and sufficiently CPU-valid, the output estimate
+is short, and HBM KV-slot pressure is high. Forced and already assigned
+backends retain their existing precedence and feasibility checks.
+
+| Option | Default |
+| --- | ---: |
+| `--agos-hbm-pressure` | 0.80 |
+| `--agos-min-idle-s` | 2.0 |
+| `--agos-cpu-fraction` | 0.80 |
+| `--agos-short-output-tokens` | 32 |
+| `--agos-session-ttl-s` | 600 |
+
+Pressure is the fraction of the configured physical KV slots occupied or
+reserved for Triton growth, capped at one. Already mapped slots count once.
+It does not measure total HBM use. The scheduler checks waiting candidates at
+tool start or publication and polls remaining candidates at most every 100 ms.
+It tries the longest remaining waits first and reclaims just enough slots to
+drop below the pressure threshold when possible. Migration uses the existing
+synchronous copy path. The control endpoint acknowledges enqueueing before
+migration, so the simulated tool can run concurrently with the scheduler.
+Transfers may still delay the scheduler's other work.
+
+### Event protocol
+
+Send inference to native `POST /generate` with a unique `rid` and
+`sampling_params.custom_params.agos` containing `agent_id` and a zero-based
+`round`. Optionally include `expected_output_tokens` or
+`use_generation_upper_bound: true`. The upper bound uses the request's
+generation allowance. The synthetic driver uses that bound unless an explicit
+workload estimate is supplied.
+
+Send `POST /agos/tool_event` with a body such as:
+
+```json
+{
+  "event": "tool_start",
+  "agent_id": "run-a-agent-0",
+  "round": 0,
+  "completed_request_id": "run-a-agent-0-round-0",
+  "tool_call_id": "run-a-agent-0-round-0-tool",
+  "tool_type": "simulated_wait",
+  "expected_tool_duration_s": 9.0,
+  "expected_next_output_tokens": 20
+}
+```
+
+`tool_end` uses the same identity fields; `session_end` requires `agent_id`
+and `round` only. A newer inference round implicitly ends the preceding tool.
+Use unique agent IDs per run and one outstanding tool per agent. A second
+tool ID for the same round is ignored. Duplicate starts do not extend the
+deadline. An early start waits for completed radix publication. A rematch
+of the committed token key resolves current slots at migration time without
+retaining an eviction lock or stale physical indices. Old rounds are ignored
+and session records expire. An idle cache flush clears policy state and policy
+counters; use fresh servers to reset all native counters and compare modes.
+
+### Reproduce the three modes on GH200
+
+From this checkout in the prepared SGLang environment, install the branch:
+
+```bash
+CUTLASS_INCLUDE_DIR=/path/to/cutlass/include bash install.sh
+export DIRECTKV_OPT_MODEL=/path/to/opt-6.7b-hf
+```
+
+Start one server at a time. Repeat with `MODE=tool_offload` and
+`MODE=tool_aware`. Use the same settings in all three runs.
+
+```bash
+MODE=capacity
+GPU_KV_TOKENS=1024
+python -m sglang.launch_server   --model-path "$DIRECTKV_OPT_MODEL" --host 127.0.0.1 --port 30001   --attention-backend adaptive --agos-policy "$MODE" --dtype bfloat16   --page-size 1 --disable-cuda-graph --disable-overlap-schedule   --max-total-tokens 6144 --max-running-requests 8   --adaptive-gpu-kv-tokens "$GPU_KV_TOKENS"   --context-length 1024 --chunked-prefill-size 256 --enable-metrics   2>&1 | tee "agos-${MODE}-${GPU_KV_TOKENS}.log"
+```
+
+From a second terminal in the same checkout, create the plans once, then
+replay each against each mode. Copy the policy mode used by the server into
+the client-side `MODE` below. Restart the server between plans for cold caches
+and independent counters.
+
+```bash
+DRIVER=../LLM_Memory_Management/opt_agent_bench_v2.py
+python "$DRIVER" --make-plan --plan /tmp/agos-pressure.csv --agents 8   --tool-steps 3 --durations 1 9 28 --seed 42
+python "$DRIVER" --make-plan --plan /tmp/agos-low.csv --agents 1   --tool-steps 3 --durations 1 9 28 --seed 42
+
+MODE=capacity
+PLAN=pressure
+python "$DRIVER" --plan "/tmp/agos-${PLAN}.csv" --tool-events   --url http://127.0.0.1:30001 --label "$MODE" --out "agos-${MODE}-${PLAN}.csv"   --prefix-repeats 15 --max-new-tokens 20
+curl -fsS http://127.0.0.1:30001/get_server_info > "agos-${MODE}-${PLAN}.json"
+```
+
+Use `PLAN=low` and a larger physical slot budget, for example
+`GPU_KV_TOKENS=2048`, for the low-pressure comparison. Repeat the full matrix
+with `--max-new-tokens 48` or a fixed-duration plan for sensitivity. Verify
+actual pressure and admissions from logs rather than assuming the launch
+parameters produce the intended pressure. Compare client completion time,
+TTFT, latency, throughput and cached tokens with `selected_*`,
+`agos_reclaimed_slots`, tier-copy bytes, row-copy time/bytes and SDPA staging
+from the server. Structured `AgOS` log entries distinguish selection from
+admission and demotion decisions from completed copies. Tiered
+`--adaptive-force triton` permits CPU-backed KV and is not a GPU-only baseline.
+
+### Checks
+
+```bash
+python tests/test_directkv_tool_policy.py -v
+python tests/run_cpu_correctness.py -q
+DIRECTKV_RUN_GH200_TESTS=1 python -m pytest -q   tests/test_directkv_adaptive_gpu.py tests/test_directkv_prefix_gpu.py -k 'not benchmark'
+```
+
+The dependency-free tests mock tensor transfers and CUDA memory queries.
+The GH200 test exercises the HTTP event, proactive tier migration, a mixed
+prefix returning on DirectKV, and comparison with cold Triton logits.

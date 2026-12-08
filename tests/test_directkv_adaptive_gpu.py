@@ -1,5 +1,8 @@
 """Same-server transitions and admission checks on OPT-6.7B BF16."""
 
+import json
+from time import monotonic, sleep
+
 import pytest
 import torch
 
@@ -110,3 +113,51 @@ def test_active_gpu_reservations_and_eviction(servers):
     final = adaptive.stats()
     assert final["gpu_free_slots"] + final["gpu_resident_slots"] == final["gpu_capacity_slots"]
     assert final["adaptive_active_requests"] == 0
+
+def test_tool_policy_reuse_after_proactive_demotion():
+    with run_server(backend="triton", disable=True) as cold:
+        with run_server(backend="adaptive", extra_args=(
+            "--adaptive-gpu-kv-tokens", "256", "--agos-policy", "tool_aware",
+            "--agos-hbm-pressure", "0.5", "--agos-cpu-fraction", "0.25",
+        )) as adaptive:
+            agent = "oracle-test"
+            source = prompt(180, 3050)
+            first = adaptive.generate(source, rid="oracle-round-0",
+                                      agos={"agent_id": agent, "round": 0})
+            before = adaptive.stats()
+            assert before["selected_triton"] == 1
+            event = {"agent_id": agent, "round": 0, "completed_request_id": "oracle-round-0",
+                     "tool_call_id": "oracle-tool"}
+            with adaptive.open("/agos/tool_event", dict(
+                event, event="tool_start", tool_type="simulated_wait",
+                expected_tool_duration_s=30, expected_next_output_tokens=4,
+            )) as response:
+                assert response.status == 202 and json.load(response)["enqueued"]
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                demoted = adaptive.stats()
+                if diff(before, demoted, "agos_reclaimed_slots") > 0:
+                    break
+                sleep(0.05)
+            else:
+                pytest.fail("Tool-start notification did not demote cached KV")
+            reclaimed = diff(before, demoted, "agos_reclaimed_slots")
+            assert diff(before, demoted, "gpu_to_cpu_bytes") == reclaimed * 32 * 2 * 32 * 128 * 2
+            assert demoted["execution_rows_in_use"] == 0
+            assert 0 < reclaimed < len(source)
+            with adaptive.open("/agos/tool_event", dict(event, event="tool_end")):
+                pass
+            # Competing cached work raises pressure before the agent returns.
+            adaptive.generate(prompt(32, 3051), force="triton")
+            previous = adaptive.stats()
+            target = source + [x[1] for x in first["meta_info"]["output_token_logprobs"]]
+            target += prompt(10, 3052)
+            actual = adaptive.generate(target, rid="oracle-round-1",
+                                       agos={"agent_id": agent, "round": 1})
+            after = adaptive.stats()
+            assert actual["meta_info"]["cached_tokens"] == len(source) + 3
+            assert diff(previous, after, "selected_directkv") == 1
+            assert diff(previous, after, "agos_heuristic_directkv_admissions") == 1
+            assert diff(previous, after, "prefill_computed_tokens") == len(target) - len(source) - 3
+            assert after["cpu_valid_slots"] > demoted["cpu_valid_slots"]
+            compare_logits(actual, cold.generate(target))

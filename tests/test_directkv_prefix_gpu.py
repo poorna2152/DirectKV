@@ -46,7 +46,7 @@ class Server:
         with self.open("/flush_cache"):
             pass
 
-    def generate(self, ids, *, stream=False, output=4, force=None):
+    def generate(self, ids, *, stream=False, output=4, force=None, rid=None, agos=None):
         body = {
             "input_ids": ids,
             "sampling_params": {"temperature": 0, "max_new_tokens": output, "ignore_eos": True},
@@ -55,8 +55,15 @@ class Server:
             "token_ids_logprob": PROBE_IDS,
             "stream": stream,
         }
+        custom = {}
         if force is not None:
-            body["sampling_params"]["custom_params"] = {"directkv_backend": force}
+            custom["directkv_backend"] = force
+        if agos is not None:
+            custom["agos"] = agos
+        if custom:
+            body["sampling_params"]["custom_params"] = custom
+        if rid is not None:
+            body["rid"] = rid
         start = monotonic()
         with self.open("/generate", body) as response:
             if not stream:

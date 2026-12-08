@@ -30,9 +30,33 @@ class AdaptiveScheduler:
         self.cohorts = None
         self.backend = None
         self.preference = "triton"
+        self.tool_policy = None
+        if hasattr(scheduler.server_args, "agos_policy"):
+            from directkv_tool_policy import ToolPolicy, validate_config
+
+            validate_config(scheduler.server_args)
+            if scheduler.server_args.agos_policy != "capacity":
+                self.tool_policy = ToolPolicy(scheduler, tiers)
+                cache_finished_req = scheduler.tree_cache.cache_finished_req
+
+                def cache_and_record(req):
+                    cache_finished_req(req)
+                    # Eager page-size-one RadixCache inserts precisely this key.
+                    # The final emitted token has not been processed by attention.
+                    if (req.sampling_params.custom_params or {}).get("agos"):
+                        self.tool_policy.finish(req, tuple((req.origin_input_ids + req.output_ids)[:-1]))
+
+                scheduler.tree_cache.cache_finished_req = cache_and_record
+            else:
+                logger.info("AgOS config %s", {
+                    key: value for key, value in vars(scheduler.server_args).items()
+                    if key.startswith("agos_")
+                })
 
     def next_batch(self, get_batch):
         s = self.scheduler
+        if self.tool_policy is not None:
+            self.tool_policy.tick()
         if self.cohorts is None:
             self.cohorts = {name: Cohort(type(s.running_batch)(reqs=[], batch_is_full=False))
                             for name in BACKENDS}
@@ -88,6 +112,15 @@ class AdaptiveScheduler:
             cpu_fits=cpu_fits,
             sdpa_fits=workspace <= workspace_budget,
         )
+        if self.tool_policy is not None:
+            req._agos_preferred = self.tool_policy.prefer_directkv(
+                req, prefix,
+                logical_fits and gpu_needed <= gpu_free + gpu_idle - gpu_reserved,
+                cpu_fits and workspace <= workspace_budget,
+                forced,
+            )
+            if req._agos_preferred:
+                chosen = "directkv"
         state = (chosen, gpu_free, gpu_idle, gpu_reserved, workspace_budget // (1024**2))
         if (chosen is None or chosen == self.backend) and (
             getattr(req, "_directkv_admission_state", None) != state
@@ -113,6 +146,12 @@ class AdaptiveScheduler:
         self.reqs[req.rid] = req
         self.tiers.active[req.rid] = Reservation(backend, span, prefix)
         self.tiers.stats[f"{admission}_{backend}"] += 1
+        returning = getattr(req, "_agos_return", None)
+        if self.tool_policy is not None and returning is not None:
+            if getattr(req, "_agos_preferred", False):
+                self.tiers.stats["agos_heuristic_directkv_admissions"] += 1
+            self.tool_policy.log("admit", agent=returning[0], request=req.rid,
+                                 tool_call=returning[1], backend=backend, outcome=admission)
 
     def begin(self, batch):
         self.tiers.current_reqs = [req.rid for req in batch.reqs]
@@ -133,3 +172,5 @@ class AdaptiveScheduler:
         self.cohorts = None
         self.backend = None
         self.reqs.clear()
+        if self.tool_policy is not None:
+            self.tool_policy.reset()

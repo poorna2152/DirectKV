@@ -482,8 +482,13 @@ def directkv_stats(scheduler, pool):
 
 def validate_adaptive_override(sampling_params):
     params = sampling_params.custom_params
-    if params is not None:
-        if not isinstance(params, dict):
-            raise ValueError("sampling_params.custom_params must be an object")
-        if params.get("directkv_backend") not in (None, "triton", "directkv"):
-            raise ValueError("directkv_backend must be triton or directkv")
+    if params is None:
+        return
+    if not isinstance(params, dict):
+        raise ValueError("sampling_params.custom_params must be an object")
+    if params.get("directkv_backend") not in (None, "triton", "directkv"):
+        raise ValueError("directkv_backend must be triton or directkv")
+    if "agos" in params:
+        from directkv_tool_policy import validate_agent
+
+        validate_agent(params["agos"])

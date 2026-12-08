@@ -54,6 +54,7 @@ def main():
         str(root / "tests/test_directkv_correctness.py"),
         str(root / "tests/test_directkv_prefix_cpu.py"),
         str(root / "tests/test_directkv_adaptive_cpu.py"),
+        str(root / "tests/test_directkv_tool_policy.py"),
         *sys.argv[1:],
     ])
 
