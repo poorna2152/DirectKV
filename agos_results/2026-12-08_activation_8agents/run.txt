@@ -1,0 +1,11 @@
+run_id=agos-benchmark.fIngX8
+model=/workspace/model
+agents=8
+seed=42
+output_tokens=20
+directkv=c0f2dc820b7f0248075dab9ce223f34d9153b6ef
+workload_driver=db4acae70e98c4942647c8a503600aec7278979f
+image=/storage/users/poornag/llm_project/LLM_Memory_Management/DirectKV/container/directkv-arm.sif
+repeats=1
+initial_order=capacity tool_offload tool_aware
+activation=before

@@ -40,6 +40,9 @@ USAGE
   exit 0
 fi
 
+if [[ -n ${AGOS_REPEAT:-} && -z ${AGOS_REPEATS:-} ]]; then
+  echo "AGOS_REPEAT is not a setting; did you mean AGOS_REPEATS?" >&2; exit 2
+fi
 [[ -x "$singularity" ]] || { echo "singularity not found" >&2; exit 1; }
 [[ -r "$image" ]] || { echo "Missing container image: $image" >&2; exit 1; }
 [[ -r "$model/config.json" ]] || { echo "Missing OPT-6.7B model in $model" >&2; exit 1; }
@@ -60,6 +63,16 @@ if [[ ! -f "$env_dir/.agos_copy_complete" ]]; then
   mv "$env_dir.partial" "$env_dir"
 fi
 
+# The activation smoke (AGOS_ACTIVATION=only|before) needs pytest, which the
+# image does not ship. Install it into the environment copy once.
+if [[ ! -d "$env_dir/lib/python3.10/site-packages/pytest" ]]; then
+  echo "Installing pytest into the environment copy..."
+  "$singularity" exec --cleanenv --bind "$env_dir:/opt/ae_python" \
+    --bind "$runtime:/workspace/runtime" --env TMPDIR=/workspace/runtime/tmp \
+    --env PYTHONNOUSERSITE=1 "$image" /opt/ae_python/bin/python3 -m pip install -q \
+    --disable-pip-version-check --cache-dir /workspace/runtime/cache/pip pytest
+fi
+
 inner='set -euo pipefail
 cd /workspace/DirectKV
 if [[ ${AGOS_SKIP_INSTALL:-0} != 1 ]]; then
@@ -68,6 +81,13 @@ if [[ ${AGOS_SKIP_INSTALL:-0} != 1 ]]; then
     { tail -n 40 /workspace/runtime/install.log >&2; exit 1; }
   echo "Install OK (log: $AGOS_HOST_RUNTIME/install.log)"
 fi
+# install.sh recopies the kernel source, which invalidates the JIT build cache.
+# Build it here so no timed replay pays the ~90 s compile in its first DirectKV step.
+echo "Building the DirectKV CUDA extension (about 90 s when the source changed)..."
+python3 -c "import torch.utils.cpp_extension; from sglang.srt.utils import set_cuda_arch; set_cuda_arch(); from sglang.srt.layers.attention.directkv_kernel import _load_extension; _load_extension()" \
+  >/workspace/runtime/extension_build.log 2>&1 ||
+  { tail -n 40 /workspace/runtime/extension_build.log >&2; exit 1; }
+echo "Extension ready"
 exec bash benchmark_agos.sh "$@"'
 
 # Forward the benchmark settings that were set on the host.

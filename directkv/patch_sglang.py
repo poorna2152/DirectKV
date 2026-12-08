@@ -51,6 +51,13 @@ def main(site):
                        "            and self.running_batch"),
     )
 
+    # The reply to GetInternalStateReq is read by the tokenizer's handle loop,
+    # which 0.4.9.post6 starts only on the first generate-type call. Without
+    # it, /get_server_info hangs on a server started with --skip-server-warmup.
+    tokenizer_manager = root / "managers" / "tokenizer_manager.py"
+    marker = "        req = GetInternalStateReq()\n"
+    replace_once(tokenizer_manager, marker, "        self.auto_create_handle_loop()\n" + marker)
+
     adaptive_patches(root, model_runner, scheduler)
     tool_policy_patches(root, scheduler)
 

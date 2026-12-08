@@ -1,0 +1,80 @@
+{
+  "run_id": "agos-benchmark.Q4qrwY-1-3-tool_aware",
+  "mode": "tool_aware",
+  "directory": "tool_aware.ZhS7MA",
+  "successful": 32,
+  "failed": 0,
+  "missing": 0,
+  "wall_s": 63.33519,
+  "completed_requests_per_s": 0.5052483461405894,
+  "output_tokens": 640,
+  "output_tokens_per_s": 10.104966922811789,
+  "prompt_tokens": 17696,
+  "cached_tokens": 12759,
+  "ttft_s": {
+    "p50": 0.142775485990569,
+    "p95": 1.2422011753893456,
+    "max": 1.573381292866543
+  },
+  "request_s": {
+    "p50": 0.8379576435545459,
+    "p95": 3.2098856917233207,
+    "max": 3.209929923992604
+  },
+  "agent_completion_s": {
+    "p50": 39.689685,
+    "p95": 63.043459999999996,
+    "max": 63.332559999999994
+  },
+  "queue_age_at_admission_s": {
+    "p50": 0.0016495839226990938,
+    "p95": 0.8382427097298202,
+    "max": 1.2207981618121266
+  },
+  "applied_tool_starts_logged": 24,
+  "counters_after_warmup": {
+    "selected_triton": 7,
+    "triton_prefill_computed_tokens": 1191,
+    "triton_prefill_prefix_tokens": 3227,
+    "triton_extend": 288,
+    "agos_prefill_host_batch_seconds": 3.4431949427817017,
+    "agos_prefill_host_batch_count": 38,
+    "triton_decode": 3648,
+    "agos_decode_host_batch_seconds": 12.08515547704883,
+    "agos_decode_host_batch_count": 400,
+    "agos_registered_turns": 32,
+    "agos_registered_agents": 8,
+    "selected_directkv": 25,
+    "gpu_to_cpu_bytes": 615514112,
+    "prefill_batches": 29,
+    "prefill_prefix_tokens": 12469,
+    "prefill_computed_tokens": 3746,
+    "prefix_copy_seconds": 0.5619855273980647,
+    "prefix_copy_bytes": 6537347072,
+    "sdpa_staged_kv_bytes": 146810601472,
+    "sdpa_extend": 1152,
+    "sdpa_decode": 14976,
+    "agos_prefixes_published": 32,
+    "agos_tool_events_received": 56,
+    "agos_tool_events_applied": 56,
+    "agos_tool_events_applied_waiting": 24,
+    "agos_offload_decisions_eligible": 8,
+    "agos_reclaimed_slots": 850,
+    "agos_proactive_d2h_bytes": 326631424,
+    "agos_offloads_success": 1,
+    "agos_offload_decisions_below_pressure": 15,
+    "agos_offload_decisions_short_remaining": 14,
+    "agos_offloads_noop": 23,
+    "agos_tool_events_applied_tool_end": 24,
+    "agos_heuristic_selection_attempts": 21,
+    "cpu_to_gpu_bytes": 1113587712,
+    "agos_offload_decisions_pinned": 11,
+    "agos_offloads_partial": 7,
+    "agos_tool_events_applied_session_end": 8,
+    "agos_offload_decisions_already_cpu": 9,
+    "agos_heuristic_directkv_admissions": 16
+  },
+  "policy_claim_blockers": [
+    "activation smoke not run in this comparison"
+  ]
+}

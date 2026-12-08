@@ -1,0 +1,63 @@
+{
+  "run_id": "agos-benchmark.Q4qrwY-1-1-capacity",
+  "mode": "capacity",
+  "directory": "capacity.CS3wbz",
+  "successful": 32,
+  "failed": 0,
+  "missing": 0,
+  "wall_s": 147.97134,
+  "completed_requests_per_s": 0.2162580943039375,
+  "output_tokens": 640,
+  "output_tokens_per_s": 4.32516188607875,
+  "prompt_tokens": 17696,
+  "cached_tokens": 12759,
+  "ttft_s": {
+    "p50": 0.30662529543042183,
+    "p95": 84.48888115272857,
+    "max": 102.86419366602786
+  },
+  "request_s": {
+    "p50": 1.9056557934964076,
+    "p95": 107.05923713606316,
+    "max": 110.04512089607306
+  },
+  "agent_completion_s": {
+    "p50": 136.842235,
+    "p95": 147.940954,
+    "max": 147.96789
+  },
+  "queue_age_at_admission_s": {
+    "p50": 0.00133613683283329,
+    "p95": 0.7584030527155843,
+    "max": 1.0937651458662003
+  },
+  "applied_tool_starts_logged": 0,
+  "counters_after_warmup": {
+    "selected_triton": 10,
+    "triton_prefill_computed_tokens": 1323,
+    "triton_prefill_prefix_tokens": 4996,
+    "triton_extend": 384,
+    "agos_prefill_host_batch_seconds": 3.5769955820869654,
+    "agos_prefill_host_batch_count": 32,
+    "triton_decode": 5472,
+    "agos_decode_host_batch_seconds": 117.21742645744234,
+    "agos_decode_host_batch_count": 306,
+    "selected_directkv": 22,
+    "gpu_to_cpu_bytes": 594018304,
+    "prefill_batches": 20,
+    "prefill_prefix_tokens": 11267,
+    "prefill_computed_tokens": 3614,
+    "prefix_copy_seconds": 0.4868679766077548,
+    "prefix_copy_bytes": 5907152896,
+    "sdpa_staged_kv_bytes": 127178113024,
+    "sdpa_extend": 1088,
+    "sdpa_decode": 13184,
+    "agos_tool_events_received": 56,
+    "agos_tool_events_ignored": 56,
+    "agos_tool_events_ignored_capacity": 56,
+    "cpu_to_gpu_bytes": 1716518912
+  },
+  "policy_claim_blockers": [
+    "activation smoke not run in this comparison"
+  ]
+}

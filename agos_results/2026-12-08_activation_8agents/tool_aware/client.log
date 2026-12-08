@@ -1,0 +1,6 @@
+Backend=tool_aware model=/workspace/model agents=8
+Saved requests.csv; successful=32/32; total_wall_s=63.171
+Completed requests/s=0.507
+Agent completion_s median=39.621
+ttft_s: mean=0.306s median=0.118s
+request_s: mean=1.394s median=0.760s

@@ -1,0 +1,23 @@
+{
+  "capacity": {
+    "runs": 1,
+    "runs_with_policy_claim_blockers": 0,
+    "observed_median": 0.23734389632343922,
+    "observed_min": 0.23734389632343922,
+    "observed_max": 0.23734389632343922
+  },
+  "tool_offload": {
+    "runs": 1,
+    "runs_with_policy_claim_blockers": 0,
+    "observed_median": 0.4990716487533736,
+    "observed_min": 0.4990716487533736,
+    "observed_max": 0.4990716487533736
+  },
+  "tool_aware": {
+    "runs": 1,
+    "runs_with_policy_claim_blockers": 0,
+    "observed_median": 0.5065613145772675,
+    "observed_min": 0.5065613145772675,
+    "observed_max": 0.5065613145772675
+  }
+}
