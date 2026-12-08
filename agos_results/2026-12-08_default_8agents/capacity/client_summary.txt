@@ -1,0 +1,6 @@
+Backend=capacity model=/workspace/model agents=8
+Saved requests.csv; successful=32/32; total_wall_s=145.813
+Completed requests/s=0.219
+Agent completion_s median=109.565
+ttft_s: mean=9.839s median=0.252s
+request_s: mean=18.838s median=2.152s

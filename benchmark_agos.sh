@@ -88,7 +88,7 @@ for mode in "$@"; do
     --chunked-prefill-size 256 --enable-metrics >"$log" 2>&1 &
   server_pid=$!
   deadline=$((SECONDS + startup_timeout))
-  until curl --noproxy '*' -fsS --max-time 2 -o /dev/null "$base/v1/models" &&
+  until curl --noproxy '*' -fs --max-time 2 -o /dev/null "$base/v1/models" &&
         grep -Fq 'The server is fired up and ready to roll!' "$log"; do
     if ! kill -0 "$server_pid" 2>/dev/null || ((SECONDS >= deadline)); then
       echo "Server did not become ready for $mode" >&2
