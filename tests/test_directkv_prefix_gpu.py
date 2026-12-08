@@ -126,6 +126,19 @@ def run_server(disable=False, backend="directkv", extra_args=()):
                 proc.wait()
             except ProcessLookupError:
                 proc.wait()
+            # The scheduler child holds the GPU memory and can outlive the
+            # launcher. Wait for the whole group so the next server, which
+            # needs half the GPU, does not start against a dying one.
+            deadline = monotonic() + 30
+            while True:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                if monotonic() >= deadline:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    deadline = float("inf")
+                sleep(0.2)
 
 
 @pytest.fixture(scope="module")
