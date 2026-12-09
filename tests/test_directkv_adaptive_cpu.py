@@ -196,3 +196,222 @@ def test_workspace_deferral_and_later_triton_admission(monkeypatch):
     assert controller.choose(req)[0] == "directkv"
     tiers.active.clear()
     assert controller.choose(req)[0] == "triton"
+
+
+def test_cohorts_share_forward_time(monkeypatch):
+    """A slow DirectKV step is followed by Triton steps until their time catches up."""
+    from directkv.directkv_adaptive_scheduler import AdaptiveScheduler
+    import directkv.directkv_adaptive_scheduler as module
+
+    _, tiers = tiered()
+    scheduler = SimpleNamespace(
+        running_batch=SimpleNamespace(reqs=[], batch_is_full=False),
+        last_batch=None, chunked_req=None, server_args=SimpleNamespace(),
+        max_running_requests=2, max_total_num_tokens=8, chunked_prefill_size=None,
+    )
+    controller = AdaptiveScheduler(tiers, scheduler)
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    cost = {"triton": 1.0, "directkv": 5.0}
+    tiers.active.update(t=SimpleNamespace(backend="triton"), d=SimpleNamespace(backend="directkv"))
+    order = []
+
+    def step():
+        def get_batch():
+            return SimpleNamespace(reqs=[SimpleNamespace(rid="t" if controller.backend == "triton" else "d",
+                                                         finished=lambda: False)])
+        batch = controller.next_batch(get_batch)
+        controller.begin(batch)
+        clock[0] += cost[controller.backend]
+        controller.end(batch)
+        order.append(controller.backend)
+
+    for _ in range(12):
+        step()
+    # Alternation would give 6 + 6; time sharing gives Triton about 5x the steps.
+    assert order.count("triton") >= 9
+    assert order.count("directkv") >= 2
+    # An idle cohort does not bank credit.
+    controller.spent = {"triton": 100.0, "directkv": 0.0}
+    controller.next_batch(lambda: None if controller.backend == "directkv" else
+                          SimpleNamespace(reqs=[]))
+    assert controller.spent["directkv"] == 100.0
+
+
+def test_cost_aware_waits_for_triton_only_when_cheaper(monkeypatch):
+    from directkv.directkv_adaptive_scheduler import AdaptiveScheduler
+    import directkv.directkv_adaptive_scheduler as module
+
+    monkeypatch.setenv("AGOS_COST_AWARE", "1")
+    _, tiers = tiered()
+    scheduler = SimpleNamespace(
+        running_batch=SimpleNamespace(reqs=[], batch_is_full=False), last_batch=None,
+        chunked_req=None, server_args=SimpleNamespace(), max_running_requests=8,
+        max_total_num_tokens=64, chunked_prefill_size=None,
+    )
+    controller = AdaptiveScheduler(tiers, scheduler)
+    assert controller.cost_aware
+    controller.step_time = {"triton": 0.02, "directkv": 0.12}
+
+    def running(rid, remaining, span):
+        controller.reqs[rid] = SimpleNamespace(
+            sampling_params=SimpleNamespace(max_new_tokens=remaining + 3), output_ids=[0, 0, 0])
+        tiers.active[rid] = SimpleNamespace(backend="triton", span=span)
+
+    running("long", 50, 4)
+    running("short", 5, 4)
+    # Fits after "short" (5 tokens) frees 4 slots: 0.1 s wait.
+    assert controller.triton_wait(needed=6, available=3) == pytest.approx(5 * 0.02)
+    # Needs both: wait for the longer one.
+    assert controller.triton_wait(needed=10, available=3) == pytest.approx(50 * 0.02)
+    # Never fits: always DirectKV.
+    assert controller.triton_wait(needed=100, available=3) == float("inf")
+    assert controller.triton_wait(needed=2, available=3) == 0.0
+
+    req = lambda tokens: SimpleNamespace(sampling_params=SimpleNamespace(max_new_tokens=tokens))
+    # 64 tokens on DirectKV cost 64 * 0.1 s = 6.4 s extra: waiting 0.1 s or 1 s is cheaper.
+    assert controller.waiting_is_cheaper(req(64), 6, 3)
+    assert controller.waiting_is_cheaper(req(64), 10, 3)
+    # 4 tokens cost 0.4 s extra: waiting 1 s is not cheaper; 0.1 s still is.
+    assert not controller.waiting_is_cheaper(req(4), 10, 3)
+    assert controller.waiting_is_cheaper(req(4), 6, 3)
+    assert not controller.waiting_is_cheaper(req(64), 100, 3)
+
+    # Decode step times follow measured steps; prefill steps are ignored.
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    decode = SimpleNamespace(is_decode=lambda: True)
+    prefill = SimpleNamespace(is_decode=lambda: False)
+    controller.backend = "directkv"
+    for mode, cost in [(decode, 0.05)] * 30 + [(prefill, 5.0)]:
+        controller.begin = lambda batch: setattr(controller, "step_started", clock[0])
+        controller.begin(None)
+        clock[0] += cost
+        controller.end(SimpleNamespace(reqs=[], forward_mode=mode))
+    assert controller.step_time["directkv"] == pytest.approx(0.05, rel=1e-2)
+
+
+def test_cost_aware_is_off_by_default(monkeypatch):
+    from directkv.directkv_adaptive_scheduler import AdaptiveScheduler
+
+    monkeypatch.delenv("AGOS_COST_AWARE", raising=False)
+    _, tiers = tiered()
+    controller = AdaptiveScheduler(tiers, SimpleNamespace(server_args=SimpleNamespace()))
+    assert not controller.cost_aware
+
+
+def test_drop_mode_evicts_idle_radix_kv_instead_of_copying():
+    """AGOS_RETAIN_IDLE_KV=0: free GPU slots by evicting unlocked radix leaves."""
+    from directkv.directkv_adaptive_scheduler import AdaptiveScheduler
+
+    state, tiers = tiered(3)
+    logical = make_gpu_prefix(state, tiers, [1, 2, 3], 17)
+    owner = SimpleNamespace(tiers=tiers, scheduler=SimpleNamespace(tree_cache=state.tree), _budget=None)
+    tiers.evict_idle = lambda count: AdaptiveScheduler.evict_idle(owner, count)
+    new = state.allocator.alloc(2)
+    tiers.prepare_gpu([], new.tolist())
+    assert tiers.stats["gpu_to_cpu_bytes"] == 0
+    assert tiers.stats["gpu_slots_demoted"] == 0
+    assert tiers.stats["gpu_slots_evicted"] == 3  # the whole leaf went
+    assert not tiers.cpu_valid
+    assert not set(logical) & tiers.gpu_slots.keys()
+    assert state.tree.match_prefix([1, 2, 3])[0].numel() == 0
+
+
+def test_drop_mode_falls_back_to_copy_for_locked_kv():
+    """Idle GPU KV held by a running request's radix node cannot be evicted."""
+    from directkv.directkv_adaptive_scheduler import AdaptiveScheduler
+
+    state, tiers = tiered(3)
+    logical = make_gpu_prefix(state, tiers, [1, 2, 3], 17)
+    _, node, *_ = state.tree.match_prefix([1, 2, 3])
+    state.tree.inc_lock_ref(node)  # e.g. a DirectKV request reusing this prefix
+    owner = SimpleNamespace(tiers=tiers, scheduler=SimpleNamespace(tree_cache=state.tree), _budget=None)
+    tiers.evict_idle = lambda count: AdaptiveScheduler.evict_idle(owner, count)
+    new = state.allocator.alloc(2)
+    tiers.prepare_gpu([], new.tolist())
+    assert tiers.stats["gpu_slots_evicted"] == 0
+    assert tiers.stats["gpu_slots_demoted"] == 2
+    assert len(set(logical) & tiers.cpu_valid) == 2
+
+
+def test_decode_fast_path_appends_one_slot():
+    state, tiers = tiered(4)
+    req = state.start([1, 2], 0)
+    logical = req.slots.tolist()
+    tiers.active["r"] = Reservation("triton", 3, set(logical))
+    tiers.prepare_gpu([], logical)
+    tiers.complete_forward("triton", logical)
+    nxt = state.allocator.alloc(1).tolist()
+    tiers.active["r"].slots.update(nxt)
+    pending = tiers.prepare_gpu_decode(nxt)
+    assert set(pending) == set(nxt) and set(pending.values()).isdisjoint(tiers.gpu_slots.values())
+    tiers.complete_forward("triton", nxt)
+    assert set(tiers.gpu_slots) == set(logical) | set(nxt)
+    with pytest.raises(RuntimeError, match="overlap"):
+        tiers.prepare_gpu_decode(nxt)
+
+
+def test_request_rows_can_skip_zeroing_on_alloc():
+    from directkv.directkv_request_pool import DirectKVRequestPool
+
+    rows = DirectKVRequestPool(1, 12, 1, 2, 1, pin_memory=False, zero_on_alloc=False)
+    rows.k_pool[0].fill_(5)
+    rows.alloc(7)
+    assert rows.k_pool[0].eq(5).all()
+    zeroing = DirectKVRequestPool(1, 12, 1, 2, 1, pin_memory=False)
+    zeroing.k_pool[0].fill_(5)
+    zeroing.alloc(7)
+    assert not zeroing.k_pool[0].any()
+
+
+def test_released_row_is_adopted_by_the_next_chunk():
+    from directkv.directkv_request_pool import DirectKVRequestPool, RequestRowLeases
+
+    rows = DirectKVRequestPool(2, 12, 1, 2, 1, pin_memory=False, zero_on_alloc=False)
+    leases = RequestRowLeases(rows, keep_released=True)
+    first = torch.tensor([5, 6, 7, 8])
+    assert leases.prefix_to_load(0, first, 0).numel() == 0
+    leases.commit(0, first)
+    row = rows.row_of(0)
+    leases.release(0)  # SGLang frees the chunked request's slot ...
+    assert 0 not in rows._req_to_row and len(rows._free) == 1
+    nxt = torch.cat((first, torch.tensor([9, 10])))
+    assert leases.adopt(1, nxt, 4)  # ... and gives it a new one
+    leases.flush()
+    assert rows.row_of(1) == row
+    assert leases.prefix_to_load(1, nxt, 4).numel() == 0  # nothing to reload
+    leases.release(1)
+    assert not leases.adopt(2, torch.tensor([1, 2, 3, 4, 5]), 4)  # other prefix
+    leases.flush()
+    assert len(rows._free) == 2 and not leases.parked
+
+
+def test_time_share_is_per_request(monkeypatch):
+    """A cohort with more requests gets proportionally more forward time."""
+    from directkv.directkv_adaptive_scheduler import AdaptiveScheduler
+    import directkv.directkv_adaptive_scheduler as module
+
+    _, tiers = tiered()
+    scheduler = SimpleNamespace(
+        running_batch=SimpleNamespace(reqs=[], batch_is_full=False),
+        last_batch=None, chunked_req=None, server_args=SimpleNamespace(),
+        max_running_requests=8, max_total_num_tokens=8, chunked_prefill_size=None,
+    )
+    controller = AdaptiveScheduler(tiers, scheduler)
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    cost = {"triton": 1.0, "directkv": 3.0}
+    size = {"triton": 1, "directkv": 6}
+    tiers.active.update({f"{b}{i}": SimpleNamespace(backend=b) for b in size for i in range(size[b])})
+    time_used = dict.fromkeys(size, 0.0)
+    for _ in range(40):
+        batch = controller.next_batch(lambda: SimpleNamespace(reqs=[
+            SimpleNamespace(rid=f"{controller.backend}{i}", finished=lambda: False)
+            for i in range(size[controller.backend])]))
+        controller.begin(batch)
+        clock[0] += cost[controller.backend]
+        time_used[controller.backend] += cost[controller.backend]
+        controller.end(batch)
+    share = time_used["directkv"] / sum(time_used.values())
+    assert 0.8 < share < 0.9  # 6/7 of the time, not 1/2

@@ -23,7 +23,8 @@ pytestmark = pytest.mark.skipif(
 )
 PATHS = ("cuda_extend", "cuda_decode", "sdpa_extend", "sdpa_decode")
 COUNTERS = (*PATHS, "prefill_batches", "prefill_prefix_tokens",
-            "prefill_computed_tokens", "prefix_copy_bytes", "prefix_copy_seconds")
+            "prefill_computed_tokens", "prefix_copy_bytes", "prefix_copy_seconds",
+            "rows_adopted")
 PROBE_IDS = [2, 4, 16, 30, 75, 100, 408, 1200, 3000, 20000]
 
 
@@ -201,18 +202,28 @@ def test_boundary(servers, prefix_len):
     prefix = prompt(prefix_len, 2500)
     a, _ = measured_request(warm, prefix + [1600], 0)
     assert a["meta_info"]["completion_tokens"] == 4
+    # Right after A finishes, B takes over A's parked execution row, which
+    # already holds the shared prefix: nothing is copied from retained KV.
     b = prefix + prompt(64, 1700)
     actual, stats = measured_request(warm, b, prefix_len)
     expected, cold = measured_request(disabled, b, 0)
     compare_logits(actual, expected)
     assert stats["prefill_computed_tokens"] < cold["prefill_computed_tokens"]
+    assert stats["rows_adopted"] == 1 and stats["prefix_copy_bytes"] == 0
+    # An unrelated request frees the parked row; C then restores the prefix
+    # from retained KV into a fresh row.
+    measured_request(warm, prompt(8, 2900 + prefix_len), 0)
+    c = prefix + prompt(64, 1800)
+    actual, stats = measured_request(warm, c, prefix_len)
+    expected, cold = measured_request(disabled, c, 0)
+    compare_logits(actual, expected)
+    assert stats["prefill_computed_tokens"] < cold["prefill_computed_tokens"]
+    assert stats["rows_adopted"] == 0
     assert stats["prefix_copy_bytes"] > 0 and stats["prefix_copy_seconds"] > 0
-    path = "cuda_extend" if prefix_len % 64 == 0 else "sdpa_extend"
-    assert stats[path] == 32
-    assert stats["cuda_extend" if path == "sdpa_extend" else "sdpa_extend"] == 0
-    assert stats["sdpa_decode"] > 0
-    if prefix_len in (63, 64, 127, 128):
-        assert stats["cuda_decode"] > 0
+    # Aligned or not, the suffix and every decode step use the zero-copy kernel.
+    assert stats["cuda_extend"] == 32
+    assert stats["sdpa_extend"] == stats["sdpa_decode"] == 0
+    assert stats["cuda_decode"] > 0
 
 
 def test_full_match_chunking_and_conversation_growth(servers):
@@ -249,7 +260,7 @@ def test_concurrent_mixed_reordered_batches_and_slot_reuse(servers):
         stats = delta(before, after)
         assert stats["prefill_computed_tokens"] == sum(len(ids) - 64 for ids in requests)
         assert stats["prefill_batches"] < len(requests), "requests did not share a prefill batch"
-        assert stats["cuda_extend"] > 0 and stats["sdpa_extend"] > 0
+        assert stats["cuda_extend"] > 0 and stats["sdpa_extend"] == 0
         assert after["execution_rows_in_use"] == 0
         for result, i in zip(responses, order):
             assert result["meta_info"]["cached_tokens"] == 64

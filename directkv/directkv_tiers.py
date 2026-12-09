@@ -42,12 +42,17 @@ class TieredKV:
         self.layers = range(start_layer, start_layer + layers)
         self.slot_bytes = slot_bytes
         self.transfer_chunk = transfer_chunk
+        self._stage = None  # pinned staging buffer for GPU<->CPU copies
         self.stats = cpu.stats
         self.gpu_free = set(range(1, capacity + 1))
         self.gpu_slots = {}
         self.cpu_valid = set()
         self.active = {}
         self.pending = {}
+        # Optional callback(count) that frees idle logical KV (for example by
+        # evicting unlocked radix leaves) until count GPU slots are free.
+        # When set, _make_room drops idle KV instead of copying it to CPU.
+        self.evict_idle = None
 
     def attach_allocator(self, allocator):
         free, clear = allocator.free, allocator.clear
@@ -105,6 +110,52 @@ class TieredKV:
         """Copy all layers, then publish residency. CPU transfers block."""
         if not slots:
             return
+        probe = self.gpu.get_key_buffer(self.layers.start)
+        if probe.is_cuda:
+            self._copy_staged(slots, physical, to_cpu, probe)
+        else:
+            self._copy_direct(slots, physical, to_cpu)
+        self.stats["gpu_to_cpu_bytes" if to_cpu else "cpu_to_gpu_bytes"] += (
+            len(slots) * self.slot_bytes
+        )
+
+    def _staging(self, rows, like):
+        """Reusable pinned buffer: one [rows, heads, dim] slice per layer and K/V."""
+        shape = (2 * len(self.layers), rows) + tuple(like.shape[1:])
+        if self._stage is None or self._stage.shape[1] < rows or self._stage.dtype != like.dtype:
+            self._stage = torch.empty(shape, dtype=like.dtype, pin_memory=True)
+        return self._stage
+
+    def _copy_staged(self, slots, physical, to_cpu, probe):
+        # Gather each layer's K and V on one side, move them through a pinned
+        # buffer with asynchronous copies, and synchronize once per chunk. The
+        # per-layer, 16-token blocking copies through pageable memory this
+        # replaces dominated the decode step whenever the radix cache demoted
+        # idle KV to make room.
+        stream = torch.cuda.current_stream(probe.device)
+        chunk = max(self.transfer_chunk, 256)
+        pairs = [(host, device) for layer in self.layers
+                 for host, device in zip(self.cpu.get_kv_buffer(layer), self.gpu.get_kv_buffer(layer))]
+        for start in range(0, len(slots), chunk):
+            n = min(chunk, len(slots) - start)
+            logical = torch.tensor(slots[start:start + n], dtype=torch.long)
+            gpu_idx = torch.tensor(physical[start:start + n], dtype=torch.long, device=probe.device)
+            stage = self._staging(chunk, probe)
+            if to_cpu:
+                for i, (_, device) in enumerate(pairs):
+                    stage[i, :n].copy_(device.index_select(0, gpu_idx), non_blocking=True)
+                stream.synchronize()
+                for i, (host, _) in enumerate(pairs):
+                    host.index_copy_(0, logical, stage[i, :n])
+            else:
+                for i, (host, _) in enumerate(pairs):
+                    torch.index_select(host, 0, logical, out=stage[i, :n])
+                for i, (_, device) in enumerate(pairs):
+                    device.index_copy_(0, gpu_idx, stage[i, :n].to(device.device, non_blocking=True))
+                # The next chunk reuses the staging buffer.
+                stream.synchronize()
+
+    def _copy_direct(self, slots, physical, to_cpu):
         for start in range(0, len(slots), self.transfer_chunk):
             logical = torch.tensor(slots[start:start + self.transfer_chunk], dtype=torch.long)
             for layer in self.layers:
@@ -121,11 +172,6 @@ class TieredKV:
                         device.index_copy_(
                             0, gpu_idx, host.index_select(0, logical).to(device.device)
                         )
-        if not to_cpu and self.gpu.get_key_buffer(self.layers.start).is_cuda:
-            torch.cuda.current_stream(self.gpu.get_key_buffer(self.layers.start).device).synchronize()
-        self.stats["gpu_to_cpu_bytes" if to_cpu else "cpu_to_gpu_bytes"] += (
-            len(slots) * self.slot_bytes
-        )
 
     def ensure_cpu(self, slots, *, release_idle=False):
         missing = sorted(set(slots) - self.cpu_valid)
@@ -143,6 +189,13 @@ class TieredKV:
         shortage = count - len(self.gpu_free)
         if shortage <= 0:
             return
+        if self.evict_idle is not None:
+            before = len(self.gpu_free)
+            self.evict_idle(count)
+            self.stats["gpu_slots_evicted"] += len(self.gpu_free) - before
+            shortage = count - len(self.gpu_free)
+            if shortage <= 0:
+                return
         idle = sorted(self.gpu_slots.keys() - self.pinned() - protect)
         if len(idle) < shortage:
             raise RuntimeError("Adaptive GPU reservation exceeded available slots")
@@ -164,6 +217,17 @@ class TieredKV:
         self.gpu_slots.update(restored)
         self.pending = {slot: self.gpu_free.pop() for slot in suffix}
         return self.gpu_slots | self.pending
+
+    def prepare_gpu_decode(self, suffix):
+        """prepare_gpu for decode steps whose prefixes are already resident.
+
+        Returns only the new slots' physical IDs; callers keep the rest.
+        """
+        if self.pending or not self.gpu_slots.keys().isdisjoint(suffix):
+            raise RuntimeError("Adaptive GPU writes overlap published slots")
+        self._make_room(len(suffix), set())
+        self.pending = {slot: self.gpu_free.pop() for slot in suffix}
+        return self.pending
 
     def complete_forward(self, backend, suffix):
         if backend == "triton":

@@ -424,15 +424,18 @@ def init_eager_opt_pool(runner):
         start_layer=runner.start_layer,
     )
     try:
+        # The prefix backend zeroes each kernel tile's tail itself (clean_end),
+        # so rows need not be cleared on every lease: that cleared every
+        # layer's full row, about 1 GB per request for a 7B model.
         execution = DirectKVRequestPool(
             rows, context, heads, cfg.head_dim, layers,
-            start_layer=runner.start_layer, dtype=dtype,
+            start_layer=runner.start_layer, dtype=dtype, zero_on_alloc=False,
         )
     except BaseException:
         retained.k_buffer.clear()
         retained.v_buffer.clear()
         raise
-    retained.execution_rows = RequestRowLeases(execution)
+    retained.execution_rows = RequestRowLeases(execution, keep_released=True)
     retained.execution_rows.bind(runner.req_to_token_pool)
     retained.stats = Counter()
     retained.budget = budget

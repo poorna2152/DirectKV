@@ -36,6 +36,36 @@ class AdaptiveScheduler:
         self.diagnostics = os.environ.get("AGOS_DIAGNOSTICS") == "1"
         self.last_progress = 0
         self.batch_started = None
+        # Budget inputs shared by consecutive deferred requests within one
+        # scheduler admission pass (next_batch); dropped whenever residency or
+        # reservations can change. Calls outside a pass always recompute.
+        self._budget = None
+        self._in_pass = False
+        # Forward time each cohort has received. The cohort with less time
+        # runs next, so fast Triton steps are not held to one per slow
+        # DirectKV step; equal time falls back to alternation.
+        self.spent = dict.fromkeys(BACKENDS, 0.0)
+        # AGOS_FAIR_SHARE=request (default): a cohort is charged its step
+        # time divided by the requests the step served, so every request,
+        # not every cohort, gets an equal share. With one Triton request and
+        # six DirectKV requests, equal cohort time halved the six requests'
+        # decode rate. AGOS_FAIR_SHARE=cohort restores equal cohort time.
+        self.share_per_request = os.environ.get("AGOS_FAIR_SHARE", "request") != "cohort"
+        self.step_started = None
+        # Cost-aware capacity selection (AGOS_COST_AWARE=1): when a request
+        # does not fit on Triton now, wait for Triton if that is expected to
+        # be quicker than decoding on DirectKV. Decode step times are running
+        # averages of this server's own steps; the priors only cover startup.
+        self.cost_aware = os.environ.get("AGOS_COST_AWARE") == "1"
+        self.step_time = {"triton": 0.025, "directkv": 0.12}
+        # AGOS_RETAIN_IDLE_KV=0: when Triton needs GPU slots, evict idle radix
+        # KV (as plain SGLang does) instead of copying it to CPU for later
+        # reuse. Retaining it only pays off when finished requests' prefixes
+        # come back, as in agent workloads; the copies cost GPU->CPU bandwidth
+        # and CPU scatter time on the critical path otherwise.
+        self.retain_idle = os.environ.get("AGOS_RETAIN_IDLE_KV", "1") != "0"
+        if not self.retain_idle:
+            tiers.evict_idle = self.evict_idle
         if hasattr(scheduler.server_args, "agos_policy"):
             from directkv_tool_policy import ToolPolicy, validate_config
 
@@ -59,6 +89,17 @@ class AdaptiveScheduler:
                     key: value for key, value in vars(scheduler.server_args).items()
                     if key.startswith("agos_")
                 })
+
+    def evict_idle(self, count):
+        """Evict unlocked radix leaves (LRU) until count GPU slots are free."""
+        tree = self.scheduler.tree_cache
+        free = self.tiers.gpu_free
+        while len(free) < count and tree.evictable_size() > 0:
+            before = tree.evictable_size()
+            tree.evict(count - len(free))
+            if tree.evictable_size() >= before:
+                break
+        self._budget = None
 
     def trace(self, stage, **fields):
         from directkv_tool_policy import trace
@@ -123,7 +164,30 @@ class AdaptiveScheduler:
                    active=len(self.reqs), gpu_free=free, gpu_reclaimable=reclaimable,
                    gpu_reserved=reserved, **fields)
 
+    def saturated(self):
+        """Every request slot is taken (both cohorts), so nothing can be admitted."""
+        return len(self.tiers.active) >= self.scheduler.max_running_requests
+
+    def _budget_inputs(self):
+        if self._budget is None or not self._in_pass:
+            t = self.tiers
+            resident = set(t.gpu_slots.keys())
+            reserved = sum(req.span - len(req.slots & resident)
+                           for req in t.active.values() if req.backend == "triton")
+            hbm_free, _ = torch.cuda.mem_get_info()
+            self._budget = (resident, resident - t.pinned(), len(t.gpu_free), reserved, hbm_free)
+        return self._budget
+
     def next_batch(self, get_batch):
+        self._budget = None
+        self._in_pass = True
+        try:
+            return self._next_batch(get_batch)
+        finally:
+            self._in_pass = False
+            self._budget = None
+
+    def _next_batch(self, get_batch):
         s = self.scheduler
         if self.tool_policy is not None:
             self.tool_policy.tick()
@@ -133,9 +197,8 @@ class AdaptiveScheduler:
         elif self.backend is not None:
             self.cohorts[self.backend] = Cohort(s.running_batch, s.last_batch, s.chunked_req)
 
-        first = self.preference
-        second = next(name for name in BACKENDS if name != first)
-        for backend in (first, second):
+        order = sorted(BACKENDS, key=lambda name: (self.spent[name], name != self.preference))
+        for backend in order:
             self.backend = backend
             cohort = self.cohorts[backend]
             s.running_batch, s.last_batch, s.chunked_req = cohort.running, cohort.last, cohort.chunked
@@ -144,6 +207,9 @@ class AdaptiveScheduler:
                 self.preference = next(name for name in BACKENDS if name != backend)
                 return batch
             self.cohorts[backend] = Cohort(s.running_batch, None, s.chunked_req)
+            # An idle cohort earns no credit: when work returns it shares
+            # time from now on instead of monopolizing the GPU to catch up.
+            self.spent[backend] = max(self.spent.values())
         self.backend = None
         if self.diagnostics:
             self.progress("idle", reason="no_admissible_batch" if s.waiting_queue else "no_waiting_work")
@@ -158,7 +224,11 @@ class AdaptiveScheduler:
         # SGLang already clamps max_new_tokens to the remaining context.
         # Reserve the full remainder, including after a retraction resumes.
         span = len(req.origin_input_ids) + req.sampling_params.max_new_tokens
-        gpu_free, gpu_idle, gpu_reserved, gpu_hit = t.gpu_budget(prefix)
+        # Same values as t.gpu_budget(prefix), without rebuilding the slot sets
+        # for every waiting request.
+        resident, unpinned, gpu_free, gpu_reserved, hbm_free = self._budget_inputs()
+        gpu_idle = len(unpinned) - len(prefix & unpinned)
+        gpu_hit = len(prefix & resident)
         gpu_needed = span - gpu_hit
         cpu_reserved = sum(r.span for r in t.active.values())
         logical_fits = (
@@ -173,7 +243,6 @@ class AdaptiveScheduler:
         workspace = sdpa_workspace_bytes(
             span, new, rows.num_kv_heads, rows.head_dim, rows.dtype.itemsize,
         )
-        hbm_free, _ = torch.cuda.mem_get_info()
         workspace_budget = min(sa.adaptive_sdpa_max_bytes, max(
             0, hbm_free - sa.adaptive_hbm_headroom_bytes,
         ))
@@ -184,6 +253,11 @@ class AdaptiveScheduler:
             cpu_fits=cpu_fits,
             sdpa_fits=workspace <= workspace_budget,
         )
+        if (self.cost_aware and chosen == "directkv" and forced is None
+                and logical_fits and self.waiting_is_cheaper(req, gpu_needed,
+                                                             gpu_free + gpu_idle - gpu_reserved)):
+            chosen = None
+            t.stats["cost_deferred_admission"] += 1
         if self.tool_policy is not None:
             req._agos_preferred = self.tool_policy.prefer_directkv(
                 req, prefix,
@@ -218,7 +292,33 @@ class AdaptiveScheduler:
                 req.extend_input_len, span - len(req.fill_ids), gpu_free, gpu_idle,
                 gpu_reserved, cpu_reserved, workspace, workspace_budget,
             )
+        if chosen is not None and chosen == self.backend:
+            # The caller now tries to add the request, which can evict or reserve.
+            self._budget = None
         return chosen, span, prefix
+
+    def triton_wait(self, needed, available):
+        """Seconds until running Triton requests free enough GPU slots (inf if never)."""
+        deficit = needed - available
+        if deficit <= 0:
+            return 0.0
+        running = []
+        for rid, reservation in self.tiers.active.items():
+            req = self.reqs.get(rid)
+            if reservation.backend != "triton" or req is None:
+                continue
+            remaining = req.sampling_params.max_new_tokens - len(getattr(req, "output_ids", ()) or ())
+            running.append((max(remaining, 0), reservation.span))
+        for remaining, span in sorted(running):
+            deficit -= span
+            if deficit <= 0:
+                return remaining * self.step_time["triton"]
+        return float("inf")
+
+    def waiting_is_cheaper(self, req, needed, available):
+        tokens = req.sampling_params.max_new_tokens
+        extra = tokens * max(0.0, self.step_time["directkv"] - self.step_time["triton"])
+        return self.triton_wait(needed, available) < extra
 
     def admit(self, req, decision):
         backend, span, prefix = decision
@@ -243,6 +343,7 @@ class AdaptiveScheduler:
                                  queue_age_s=self.queue_age(req))
 
     def begin(self, batch):
+        self.step_started = time.monotonic()
         if self.diagnostics:
             self.batch_started = time.monotonic()
             if self.batch_started - self.last_progress >= 1:
@@ -254,6 +355,20 @@ class AdaptiveScheduler:
             raise RuntimeError("Adaptive scheduler created a mixed-backend batch")
 
     def end(self, batch):
+        if self.step_started is not None and self.backend in self.spent:
+            # With the overlap scheduler disabled, process_batch_result has
+            # synchronized, so host time covers the GPU work of this step.
+            elapsed = time.monotonic() - self.step_started
+            served = max(1, len(batch.reqs)) if self.share_per_request else 1
+            self.spent[self.backend] += elapsed / served
+            self.step_started = None
+            mode = getattr(batch, "forward_mode", None)
+            if mode is not None and mode.is_decode():
+                self.step_time[self.backend] += 0.2 * (elapsed - self.step_time[self.backend])
+            if mode is not None:
+                phase = "decode" if mode.is_decode() else "extend"
+                self.tiers.stats[f"step_{self.backend}_{phase}_seconds"] += elapsed
+                self.tiers.stats[f"step_{self.backend}_{phase}_count"] += 1
         if self.diagnostics:
             elapsed = time.monotonic() - self.batch_started
             phase = "decode" if batch.forward_mode.is_decode() else "prefill"
@@ -269,10 +384,13 @@ class AdaptiveScheduler:
                 self.release(req)
 
     def release(self, req):
+        self._budget = None
         self.tiers.active.pop(req.rid, None)
         self.reqs.pop(req.rid, None)
 
     def reset(self):
+        self._budget = None
+        self.spent = dict.fromkeys(BACKENDS, 0.0)
         self.cohorts = None
         self.backend = None
         self.reqs.clear()

@@ -9,7 +9,8 @@
 # copies its Python environment (~9 GB) to AGOS_ENV_DIR and binds that copy
 # over /opt/ae_python; install.sh then patches the copy, never the image.
 # Every run reinstalls the branch so edits under directkv/ take effect.
-# Any AGOS_* setting from benchmark_agos.sh --help is passed through.
+# Any AGOS_*, EXP_*, TRACE_* or AGENTIC_* setting is passed through. AGOS_SCRIPT picks the
+# inner script (default benchmark_agos.sh; see run_experiments.sh).
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -88,14 +89,16 @@ python3 -c "import torch.utils.cpp_extension; from sglang.srt.utils import set_c
   >/workspace/runtime/extension_build.log 2>&1 ||
   { tail -n 40 /workspace/runtime/extension_build.log >&2; exit 1; }
 echo "Extension ready"
-exec bash benchmark_agos.sh "$@"'
+exec bash "${AGOS_SCRIPT:-benchmark_agos.sh}" "$@"'
 
-# Forward the benchmark settings that were set on the host.
+# Forward the benchmark settings that were set on the host: every AGOS_*,
+# EXP_*, TRACE_*, AGENTIC_* and DIRECTKV_BATCHED variable, except wrapper-owned paths.
 passthrough=()
-for name in AGOS_AGENTS AGOS_GPU_KV_TOKENS AGOS_PORT AGOS_OUTPUT_TOKENS \
-            AGOS_STARTUP_TIMEOUT AGOS_SKIP_INSTALL AGOS_REPEATS AGOS_ACTIVATION; do
-  [[ -n ${!name:-} ]] && passthrough+=(--env "$name=${!name}")
-done
+while IFS= read -r name; do
+  case "$name" in AGOS_ENV_DIR|AGOS_RUNTIME_DIR|AGOS_RESULTS_DIR|AGOS_BENCH_ROOT|AGOS_DRIVER|\
+    AGOS_OUTPUT_ROOT|AGOS_HOST_RUNTIME|AGOS_DIRECTKV_REV|AGOS_DRIVER_REV|AGOS_IMAGE_PATH) continue ;; esac
+  passthrough+=(--env "$name=${!name}")
+done < <(compgen -e | grep -E '^((AGOS|EXP|TRACE|AGENTIC)_|DIRECTKV_BATCHED$)' || true)
 
 echo "Results will be written under $results"
 "$singularity" exec --cleanenv --nv --pid --ipc \

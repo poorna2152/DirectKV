@@ -48,7 +48,11 @@ class DirectKVRequestPool:
         dtype: torch.dtype = torch.bfloat16,
         allocate=torch.zeros,
         pin_memory: bool = True,
+        zero_on_alloc: bool = True,
     ):
+        # Users that zero what they read (the prefix backend clears each
+        # tile's tail itself) can skip clearing whole rows on every alloc.
+        self.zero_on_alloc  = zero_on_alloc
         self.max_reqs       = max_reqs
         self.max_seqlen_pad = _pad64(max_seqlen)
         self.num_kv_heads   = num_kv_heads
@@ -98,7 +102,7 @@ class DirectKVRequestPool:
         row = self._free.pop()
         self._req_to_row[req_id] = row
         # Zero out the row so stale KV from a previous request doesn't leak.
-        for li in range(self.num_layers):
+        for li in range(self.num_layers if self.zero_on_alloc else 0):
             self.k_pool[li][row].zero_()
             self.v_pool[li][row].zero_()
 
@@ -164,9 +168,16 @@ class RequestRowLeases:
     with an empty mapping even when it is assigned to the same execution row.
     """
 
-    def __init__(self, rows):
+    def __init__(self, rows, keep_released=False):
         self.rows = rows
         self.mappings = {}
+        # keep_released: a released lease's row is parked with its mapping
+        # until the next forward, so a request that comes back under a new
+        # request slot keeps its row. SGLang moves a chunked prefill to a new
+        # slot after every chunk; without this, each chunk reloaded all
+        # earlier chunks from retained KV.
+        self.keep_released = keep_released
+        self.parked = []
 
     def bind(self, request_pool):
         alloc, free, clear = request_pool.alloc, request_pool.free, request_pool.clear
@@ -211,12 +222,36 @@ class RequestRowLeases:
         self.mappings[index] = slots.clone()
 
     def release(self, index):
-        self.mappings.pop(index, None)
-        self.rows.free(index)
+        mapping = self.mappings.pop(index, None)
+        row = self.rows._req_to_row.get(index)
+        if self.keep_released and mapping is not None and len(mapping) and row is not None:
+            del self.rows._req_to_row[index]
+            self.parked.append((mapping, row))
+        else:
+            self.rows.free(index)
+
+    def adopt(self, index, slots, past):
+        """Give a new lease the parked row that already holds slots[:past]."""
+        if index in self.mappings or past == 0:
+            return False
+        for i, (mapping, row) in enumerate(self.parked):
+            if len(mapping) >= past and torch.equal(mapping[:past], slots[:past]):
+                del self.parked[i]
+                self.rows._req_to_row[index] = row
+                self.mappings[index] = mapping
+                return True
+        return False
+
+    def flush(self):
+        """Return parked rows nobody adopted to the free list."""
+        for _, row in self.parked:
+            self.rows._free.append(row)
+        self.parked.clear()
 
     def clear(self):
         for index in list(self.mappings):
             self.release(index)
+        self.flush()
 
 
 def load_row_prefix(row, retained, slots):

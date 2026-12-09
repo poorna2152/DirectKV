@@ -124,6 +124,22 @@ def directkv_attend(q, k, v, scale, past):
     return _load_extension().directkv_attend(q, k, v, scale, past)
 
 
+def directkv_attend_batched(q, k_pool, v_pool, rows, pasts, scale):
+    """One launch: q[b] attends to pool row rows[b] with 64-aligned past pasts[b]."""
+    return _load_extension().directkv_attend_batched(q, k_pool, v_pool, list(rows), list(pasts), scale)
+
+
+def directkv_write_kv_rows(k_new, v_new, k_pool, v_pool, k_ret, v_ret, rows, positions, slots):
+    """Write each token's K/V into its pinned execution row and retained slot from the GPU."""
+    return _load_extension().directkv_write_kv_rows(
+        k_new, v_new, k_pool, v_pool, k_ret, v_ret, list(rows), list(positions), list(slots))
+
+
+def has_batched_attend():
+    ext = _load_extension()
+    return hasattr(ext, "directkv_attend_batched") and hasattr(ext, "directkv_write_kv_rows")
+
+
 # ---------------------------------------------------------------------------
 # SMPv2 CPU-KV extension  (fused projection + Neox RoPE + attention, SM90)
 # ---------------------------------------------------------------------------

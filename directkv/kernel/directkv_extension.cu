@@ -30,6 +30,8 @@
 #include <cuda_bf16.h>
 #include <cfloat>
 #include <limits>
+#include <vector>
+#include <algorithm>
 
 // Main kernel (includes proj_fused_kernel_traits_sm90.h, softmax.h, utils.h)
 #include "directKV_kernel.cuh"
@@ -167,7 +169,9 @@ static torch::Tensor directkv_fwd_impl(
     bool  is_causal,
     int   seqlen_past,
     int   q_pos_start,
-    bool preprojected_kv = false)
+    bool preprojected_kv = false,
+    int const* d_pool_rows = nullptr,   // batched: device int32[B] pool rows
+    int const* d_seqlen_past = nullptr) // batched: device int32[B] past lengths
 {
     const int B        = (int)Q.size(0);
     const int S_new    = (int)Q.size(1);
@@ -176,8 +180,10 @@ static torch::Tensor directkv_fwd_impl(
     const int NH_q     = (int)Q.size(2);     // Q heads (NH_q; == NH for MHA)
     const int gqa_r    = NH_q / NH;          // GQA ratio (1 for MHA)
     const int S_total  = (int)K_cpu.size(1);
+    const int B_kv     = (int)K_cpu.size(0);    // pool rows (== B unless batched)
+    const bool batched = d_seqlen_past != nullptr;
 
-    TORCH_CHECK(S_total == seqlen_past + S_new,
+    TORCH_CHECK(batched || S_total == seqlen_past + S_new,
         "K_cpu S_total (", S_total, ") != seqlen_past (", seqlen_past,
         ") + S_new (", S_new, ")");
 
@@ -238,18 +244,26 @@ static torch::Tensor directkv_fwd_impl(
         cu_ok(make_tma_W  (&h_Wv, Wv.data_ptr(),     NH, kD,     H,   kHC),      "Wv");
     }
     cu_ok(make_tma_Q  (&h_Q,  Q.data_ptr(),      B, S_new,   NH_q, kD),      "Q"); // NH_q for GQA
-    cu_ok(make_tma_K_cpu(&h_K, K_cpu.data_ptr(), B, S_total, NH,  kD, kBN), "K_cpu");
-    cu_ok(make_tma_V_cpu(&h_V, V_cpu.data_ptr(), B, S_total, NH,  kD),      "V_cpu");
+    cu_ok(make_tma_K_cpu(&h_K, K_cpu.data_ptr(), B_kv, S_total, NH,  kD, kBN), "K_cpu");
+    cu_ok(make_tma_V_cpu(&h_V, V_cpu.data_ptr(), B_kv, S_total, NH,  kD),      "V_cpu");
 
-    // Copy to device (synchronous; descriptors are 128 bytes each)
+    // Copy to device in stream order. Asynchronous copies from pageable host
+    // memory are staged before the call returns, so the stack descriptors may
+    // go out of scope, and the copy runs after earlier kernels on this stream
+    // that read the shared descriptors. Synchronous cudaMemcpy would instead
+    // wait for the whole device on every call.
+    auto put_desc = [&](CUtensorMap* dst, CUtensorMap const* src) {
+        TORCH_CHECK(cudaMemcpyAsync(dst, src, sizeof(CUtensorMap),
+            cudaMemcpyHostToDevice, stream) == cudaSuccess, "TMA descriptor copy failed");
+    };
     if (!preprojected_kv) {
-        TORCH_CHECK(cudaMemcpy(g_tma_X,     &h_X,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
-        TORCH_CHECK(cudaMemcpy(g_tma_Wk,    &h_Wk, sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
-        TORCH_CHECK(cudaMemcpy(g_tma_Wv,    &h_Wv, sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
+        put_desc(g_tma_X,  &h_X);
+        put_desc(g_tma_Wk, &h_Wk);
+        put_desc(g_tma_Wv, &h_Wv);
     }
-    TORCH_CHECK(cudaMemcpy(g_tma_Q,     &h_Q,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
-    TORCH_CHECK(cudaMemcpy(g_tma_K_cpu, &h_K,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
-    TORCH_CHECK(cudaMemcpy(g_tma_V_cpu, &h_V,  sizeof(CUtensorMap), cudaMemcpyHostToDevice) == cudaSuccess);
+    put_desc(g_tma_Q,     &h_Q);
+    put_desc(g_tma_K_cpu, &h_K);
+    put_desc(g_tma_V_cpu, &h_V);
 
     // --- Output tensor: [B, S_new, NH_q, kD] ---
     auto O = torch::empty({B, S_new, NH_q, kD}, Q.options());
@@ -301,7 +315,8 @@ static torch::Tensor directkv_fwd_impl(
     p.tma_Q     = g_tma_Q;
     p.tma_K_cpu = g_tma_K_cpu;
     p.tma_V_cpu = g_tma_V_cpu;
-    p.ptr_req_pool_indices = nullptr;   // non-graph path: K/V indexed by batch directly
+    p.ptr_req_pool_indices = d_pool_rows;   // null: K/V indexed by batch directly
+    p.ptr_seqlen_past      = d_seqlen_past; // null: one past length for the batch
 
     // --- Launch ---
     cudaError_t err =
@@ -662,8 +677,123 @@ static torch::Tensor directkv_attend(
         (float)scale, true, (int)seqlen_past, -1, true);
 }
 
+// Host int64 lists -> one device int32 tensor, copied asynchronously.
+static torch::Tensor device_ints(std::vector<std::vector<int64_t>> const& lists,
+                                 torch::Device device)
+{
+    std::vector<int32_t> flat;
+    for (auto const& list : lists)
+        for (int64_t v : list) flat.push_back((int32_t)v);
+    auto host = torch::empty({(int64_t)flat.size()},
+        torch::dtype(torch::kInt32).pinned_memory(true));
+    std::copy(flat.begin(), flat.end(), host.data_ptr<int32_t>());
+    return host.to(device, at::kInt, /*non_blocking=*/true);
+}
+
+// One launch for several requests' 64-row query tiles. Q[b] attends to pool
+// row rows[b] of K/V with its own 64-aligned past length pasts[b]; each row
+// must hold valid KV in [0, past + S) with zeros after the real tokens.
+static torch::Tensor directkv_attend_batched(
+    torch::Tensor Q, torch::Tensor K_pool, torch::Tensor V_pool,
+    std::vector<int64_t> rows, std::vector<int64_t> pasts, double scale)
+{
+    SMPV2_CHECK_CUDA(Q);
+    SMPV2_CHECK_CPU(K_pool); SMPV2_CHECK_CPU(V_pool);
+    SMPV2_CHECK_CONTIG(Q); SMPV2_CHECK_CONTIG(K_pool); SMPV2_CHECK_CONTIG(V_pool);
+    SMPV2_CHECK_BF16(Q); SMPV2_CHECK_BF16(K_pool); SMPV2_CHECK_BF16(V_pool);
+    TORCH_CHECK(K_pool.is_pinned() && V_pool.is_pinned(), "DirectKV requires pinned KV rows");
+    TORCH_CHECK(Q.dim() == 4 && K_pool.dim() == 4 && K_pool.sizes() == V_pool.sizes(),
+        "Expected Q [B, S, Hq, D] and K/V pools [rows, S_max, H, D]");
+    const int64_t B = Q.size(0), S = Q.size(1);
+    TORCH_CHECK(B > 0 && (int64_t)rows.size() == B && (int64_t)pasts.size() == B,
+        "rows and pasts need one entry per batch position");
+    TORCH_CHECK(Q.size(3) == kD && K_pool.size(3) == kD && K_pool.size(2) > 0
+        && Q.size(2) % K_pool.size(2) == 0, "Invalid DirectKV attention shape");
+    TORCH_CHECK(S % kBM == 0, "DirectKV requires whole 64-row query tiles");
+    for (int64_t b = 0; b < B; ++b) {
+        TORCH_CHECK(rows[b] >= 0 && rows[b] < K_pool.size(0), "pool row out of range");
+        TORCH_CHECK(pasts[b] >= 0 && pasts[b] % kBN == 0 && pasts[b] + S <= K_pool.size(1),
+            "past length must be 64-aligned and fit the pool row");
+    }
+    auto meta = device_ints({rows, pasts}, Q.device());
+    auto out = directkv_fwd_impl({}, {}, {}, Q, K_pool, V_pool, c10::nullopt,
+        (float)scale, true, 0, -1, true,
+        meta.data_ptr<int32_t>(), meta.data_ptr<int32_t>() + B);
+    // The caching allocator reuses meta only after this stream's work.
+    return out;
+}
+
+// Write one new token's K and V per request into its pinned execution row
+// (rows[b], positions[b]) and its retained slot (slots[b]) directly from the
+// GPU, so neither a device-to-host copy nor a host-side publish is needed.
+__global__ void write_kv_rows_kernel(
+    __nv_bfloat16 const* __restrict__ k_new, __nv_bfloat16 const* __restrict__ v_new,
+    __nv_bfloat16* k_pool, __nv_bfloat16* v_pool,
+    __nv_bfloat16* k_ret, __nv_bfloat16* v_ret,
+    int const* meta, int B, int64_t row_stride, int64_t token_elems)
+{
+    const int b = blockIdx.x;
+    const bool is_v = blockIdx.y == 1;
+    const int row = meta[b], pos = meta[B + b], slot = meta[2 * B + b];
+    auto const* src = reinterpret_cast<uint4 const*>((is_v ? v_new : k_new) + b * token_elems);
+    auto* pool = reinterpret_cast<uint4*>(
+        (is_v ? v_pool : k_pool) + row * row_stride + (int64_t)pos * token_elems);
+    auto* ret = reinterpret_cast<uint4*>((is_v ? v_ret : k_ret) + (int64_t)slot * token_elems);
+    const int64_t n = token_elems / 8;   // 8 bf16 per uint4
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        uint4 x = src[i];
+        pool[i] = x;
+        ret[i] = x;
+    }
+}
+
+static void directkv_write_kv_rows(
+    torch::Tensor k_new, torch::Tensor v_new,
+    torch::Tensor K_pool, torch::Tensor V_pool,
+    torch::Tensor K_ret, torch::Tensor V_ret,
+    std::vector<int64_t> rows, std::vector<int64_t> positions, std::vector<int64_t> slots)
+{
+    SMPV2_CHECK_CUDA(k_new); SMPV2_CHECK_CUDA(v_new);
+    for (auto* t : {&K_pool, &V_pool, &K_ret, &V_ret}) {
+        TORCH_CHECK(t->device().is_cpu() && t->is_pinned() && t->is_contiguous()
+            && t->scalar_type() == at::kBFloat16, "KV pools must be contiguous pinned bf16");
+    }
+    SMPV2_CHECK_CONTIG(k_new); SMPV2_CHECK_CONTIG(v_new);
+    SMPV2_CHECK_BF16(k_new); SMPV2_CHECK_BF16(v_new);
+    for (auto* t : {&k_new, &v_new, &K_pool, &V_pool, &K_ret, &V_ret}) {
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
+            "KV tensors must be 16-byte aligned");
+    }
+    const int64_t B = k_new.size(0);
+    const int64_t token_elems = K_pool.size(2) * K_pool.size(3);
+    TORCH_CHECK(k_new.numel() == B * token_elems && v_new.sizes() == k_new.sizes(),
+        "k_new/v_new must be [B, heads, dim] matching the pools");
+    TORCH_CHECK(K_ret.size(1) * K_ret.size(2) == token_elems && V_ret.sizes() == K_ret.sizes(),
+        "retained pools must have the same token layout");
+    TORCH_CHECK(token_elems % 8 == 0, "token size must be a multiple of 8 elements");
+    TORCH_CHECK((int64_t)rows.size() == B && (int64_t)positions.size() == B
+        && (int64_t)slots.size() == B, "one row, position and slot per token");
+    for (int64_t b = 0; b < B; ++b) {
+        TORCH_CHECK(rows[b] >= 0 && rows[b] < K_pool.size(0)
+            && positions[b] >= 0 && positions[b] < K_pool.size(1)
+            && slots[b] >= 0 && slots[b] < K_ret.size(0), "row, position or slot out of range");
+    }
+    if (B == 0) return;
+    auto meta = device_ints({rows, positions, slots}, k_new.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    auto bf = [](torch::Tensor& t) { return reinterpret_cast<__nv_bfloat16*>(t.data_ptr()); };
+    write_kv_rows_kernel<<<dim3((unsigned)B, 2), 128, 0, stream>>>(
+        reinterpret_cast<__nv_bfloat16 const*>(k_new.data_ptr()),
+        reinterpret_cast<__nv_bfloat16 const*>(v_new.data_ptr()),
+        bf(K_pool), bf(V_pool), bf(K_ret), bf(V_ret),
+        meta.data_ptr<int32_t>(), (int)B, K_pool.size(1) * token_elems, token_elems);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "write_kv_rows_kernel failed");
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("directkv_attend", &directkv_attend);
+    m.def("directkv_attend_batched", &directkv_attend_batched);
+    m.def("directkv_write_kv_rows", &directkv_write_kv_rows);
     m.doc() = "DirectKV CPU-KV: fused X->KV projection + Neox RoPE + attention (SM90 bf16)";
     m.def("directkv_fwd", &directkv_fwd,
         py::arg("X"),

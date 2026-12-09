@@ -47,7 +47,9 @@ def test_cross_tier_rounds(servers, first, second, transfer):
     if second == "directkv":
         assert after["gpu_free_slots"] - before["gpu_free_slots"] == matched
         assert diff(before, after, "gpu_slots_demoted") == matched
-        assert diff(before, after, "sdpa_extend") == 32
+        # The unaligned 32-token suffix runs on the zero-copy kernel (shifted tile).
+        assert diff(before, after, "cuda_extend") == 32
+        assert diff(before, after, "sdpa_extend") == 0
     else:
         assert diff(before, after, "triton_extend") == 32
         assert diff(before, after, "triton_decode") == 3 * 32
@@ -84,12 +86,12 @@ def test_policy_and_decode_staging(servers):
     start = adaptive.stats()
     result = adaptive.generate(short, force="directkv")
     end = adaptive.stats()
-    assert diff(start, end, "sdpa_extend") == 32
-    assert diff(start, end, "cuda_decode") == 32
-    assert diff(start, end, "sdpa_decode") == 2 * 32
-    # Prefill stages length 63, then decode stages lengths 64 and 66.
-    # The direct kernel consumes the pinned row at past length 64.
-    assert diff(start, end, "sdpa_staged_kv_bytes") == (63 + 64 + 66) * 32 * 2 * 32 * 128 * 2
+    # Prefill (63 tokens) and all three decode steps (past 63, 64, 65) read the
+    # pinned row with the zero-copy kernel; nothing is staged through SDPA.
+    assert diff(start, end, "cuda_extend") == 32
+    assert diff(start, end, "cuda_decode") == 3 * 32
+    assert diff(start, end, "sdpa_extend") == diff(start, end, "sdpa_decode") == 0
+    assert diff(start, end, "sdpa_staged_kv_bytes") == 0
     compare_logits(result, ample)
 
 

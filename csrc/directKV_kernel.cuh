@@ -183,6 +183,12 @@ struct SmParallelV2CpuKVParams {
     // ptr_req_pool_indices[b] = pool row for batch position b (device int32[batch]).
     // Null in the non-graph path — kernel uses batch (= blockIdx.y) directly.
     int const* ptr_req_pool_indices;
+
+    // Batched variable-length attention: if non-null, batch position b has
+    // its own 64-aligned past length ptr_seqlen_past[b] (device int32[batch]);
+    // num_n_blocks_past, num_n_blocks and the causal offset follow from it.
+    // Used with ptr_req_pool_indices so one launch serves several requests.
+    int const* ptr_seqlen_past;
 };
 
 // ---------------------------------------------------------------------------
@@ -381,10 +387,17 @@ void sm_parallel_v2_cpu_kv_fwd_kernel(SmParallelV2CpuKVParams params)
     int kv_phase = 0;
 
     // Hoist dynamic loop bounds (support CUDA graph via device-memory pointers)
-    const int num_n_blocks      = params.ptr_num_n_blocks
+    const int seqlen_past       = params.ptr_seqlen_past
+                                    ? params.ptr_seqlen_past[batch]
+                                    : params.seqlen_past;
+    const int num_n_blocks      = params.ptr_seqlen_past
+                                    ? (seqlen_past + params.seqlen_new) / kBlockN
+                                    : params.ptr_num_n_blocks
                                     ? *params.ptr_num_n_blocks
                                     : params.num_n_blocks;
-    const int num_n_blocks_past = params.ptr_num_n_blocks_past
+    const int num_n_blocks_past = params.ptr_seqlen_past
+                                    ? seqlen_past / kBlockN
+                                    : params.ptr_num_n_blocks_past
                                     ? *params.ptr_num_n_blocks_past
                                     : params.num_n_blocks_past;
 
@@ -443,7 +456,7 @@ void sm_parallel_v2_cpu_kv_fwd_kernel(SmParallelV2CpuKVParams params)
                         uint32_t sx_addr = static_cast<uint32_t>(
                             __cvta_generic_to_shared(sX_p[stg]));
                         // X covers only new tokens: subtract seqlen_past to get local index.
-                        tma_load_3d(sx_addr, params.tma_X, h_off, n_start - params.seqlen_past, batch, bar_addr);
+                        tma_load_3d(sx_addr, params.tma_X, h_off, n_start - seqlen_past, batch, bar_addr);
                     }
                     ++pipe_proj_write;
                 }
@@ -665,7 +678,7 @@ void sm_parallel_v2_cpu_kv_fwd_kernel(SmParallelV2CpuKVParams params)
                         Tensor t0ScS_rc = make_tensor(t0ScS.data(),
                             flash::convert_layout_acc_rowcol(t0ScS.layout()));
                         int thread_col_offset = get<1>(tScS_rc(_0{}, _0{}));
-                        int causal_row_offset = m_start + 1 + params.seqlen_past - n_start - thread_col_offset;
+                        int causal_row_offset = m_start + 1 + seqlen_past - n_start - thread_col_offset;
                         #pragma unroll
                         for (int m = 0; m < size<0>(acc_s_rc); ++m) {
                             int row_rel   = get<0>(tScS_rc(m, _0{}));

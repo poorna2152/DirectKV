@@ -40,6 +40,21 @@ def main(site):
 
 ''' + marker,
     )
+    # KV-pool occupancy for every backend, so plain Triton servers can be
+    # sampled the same way as adaptive ones. Inserted after the marker so the
+    # DirectKV block above stays contiguous with it on reinstall.
+    replace_once(
+        scheduler, marker,
+        marker + '''        ret["kv_pool"] = {
+            "max_total_num_tokens": int(self.max_total_num_tokens),
+            "available_tokens": int(self.token_to_kv_pool_allocator.available_size()),
+            "evictable_tokens": int(self.tree_cache.evictable_size()),
+            "protected_tokens": int(self.tree_cache.protected_size()),
+            "running_reqs": len(self.running_batch.reqs),
+            "waiting_reqs": len(self.waiting_queue),
+        }
+''',
+    )
     # A chunked request can hold a radix lock between batches while both
     # waiting_queue and running_batch are empty.
     marker = ("            len(self.waiting_queue) == 0\n"
@@ -128,6 +143,17 @@ def adaptive_patches(root, model_runner, scheduler):
 """ + marker.splitlines(keepends=True)[1] + """            if self.adaptive_kv is not None and req in adder.can_run_list:
                 self.adaptive_kv.admit(req, decision)
 """)
+    # Separate step so an environment patched before this change still updates.
+    # Once every request slot is taken (both cohorts), each remaining waiting
+    # request would only be deferred; stop instead of running a radix match
+    # and an admission check for each of them on every scheduler step.
+    marker = """            req.init_next_round_input(self.tree_cache)
+            if self.adaptive_kv is not None:
+                decision = self.adaptive_kv.choose(req)
+"""
+    replace_once(scheduler, marker, """            if self.adaptive_kv is not None and self.adaptive_kv.saturated():
+                break
+""" + marker)
     marker = "                result = self.run_batch(batch)\n                self.process_batch_result(batch, result)\n"
     replace_once(scheduler, marker, """                if self.adaptive_kv is not None:
                     self.adaptive_kv.begin(batch)
